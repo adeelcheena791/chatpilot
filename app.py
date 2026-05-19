@@ -142,25 +142,27 @@ STRICT RULES:
 Example format: ["reply one", "reply two", "reply three"]"""
 
     payload = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}]
+        "model": "openrouter/auto",
+        "max_tokens": 200,
+        "messages": [{"role": "user", "content": prompt}]
     }).encode('utf-8')
 
-    gemini_key = os.environ.get('GEMINI_API_KEY', '')
+    openrouter_key = os.environ.get('OPENROUTER_API_KEY', '')
     req = urllib.request.Request(
-        f'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={gemini_key}',
+        'https://openrouter.ai/api/v1/chat/completions',
         data=payload,
-        headers={'Content-Type': 'application/json'}
+        headers={
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + openrouter_key
+        }
     )
 
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read()
-            print(f"✅ Gemini response: {raw[:300]}")
-            result = json.loads(raw)
-            text = result['candidates'][0]['content']['parts'][0]['text'].strip()
+            result = json.loads(resp.read())
+            text = result['choices'][0]['message']['content'].strip()
             text = text.replace('```json', '').replace('```', '').strip()
             suggestions = json.loads(text)
-            print(f"✅ Suggestions: {suggestions}")
             return jsonify({'suggestions': suggestions})
     except Exception as e:
         import traceback

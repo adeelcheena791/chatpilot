@@ -512,6 +512,7 @@ function toggleAI(){
 function sendMessage(){
   const input = document.getElementById('msgInput');
   const text = input.value.trim();
+  console.log('sendMessage called, text:', text, 'currentChatEmail:', currentChatEmail, 'aiOn:', aiOn);
   if(!text || !currentChatEmail) return;
   addMessage(text, 'sent');
   socket.emit('message', {text, room: currentChatEmail, tone: document.getElementById('toneSelect').value});
@@ -519,7 +520,6 @@ function sendMessage(){
   autoResize(input);
   if(aiOn) setTimeout(()=>getAISuggestions(text), 300);
 }
-
 function addMessage(text, type){
   const area = document.getElementById('messagesArea');
   // Remove empty state if present
