@@ -1,7 +1,7 @@
 import urllib.request
 import json
 
-key = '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'
+key = 'your_key_here'
 
 payload = json.dumps({
     "model": "openrouter/auto",
