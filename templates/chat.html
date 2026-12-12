@@ -493,6 +493,8 @@ let aiOn = true;
 let currentUser = {};
 let currentChatEmail = '';
 let pendingRequests = [];
+const chatLog = {};        // friend email -> messages seen this session
+const unread = new Set();  // friends with messages not yet opened
 const socket = io();
 
 // ─── LOAD CURRENT USER ────────────────────────────────────────────
@@ -518,13 +520,16 @@ function toggleAI(){
 function sendMessage(){
   const input = document.getElementById('msgInput');
   const text = input.value.trim();
-  console.log('sendMessage called, text:', text, 'currentChatEmail:', currentChatEmail, 'aiOn:', aiOn);
   if(!text || !currentChatEmail) return;
+  remember(currentChatEmail, text, 'sent');
   addMessage(text, 'sent');
   socket.emit('message', {text, room: currentChatEmail, tone: document.getElementById('toneSelect').value});
   input.value = '';
   autoResize(input);
   if(aiOn) setTimeout(()=>getAISuggestions(text), 300);
+}
+function remember(email, text, type){
+  (chatLog[email] = chatLog[email] || []).push({text, type});
 }
 function addMessage(text, type){
   const area = document.getElementById('messagesArea');
@@ -542,7 +547,7 @@ function addMessage(text, type){
 }
 
 function escapeHtml(str){
-  return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
 function useSuggestion(btn){
@@ -619,6 +624,8 @@ function openChat(name, initials, email){
 
   const area = document.getElementById('messagesArea');
   area.innerHTML = '';
+  unread.delete(currentChatEmail);
+  (chatLog[currentChatEmail] || []).forEach(m=>addMessage(m.text, m.type));
 
   if(window.innerWidth <= 768) toggleSidebar();
   if(email) socket.emit('join', {room: email});
@@ -636,10 +643,10 @@ function loadFriends(){
         div.className = 'contact-item';
         div.dataset.name = friend.name.toLowerCase();
         div.innerHTML = `
-          <div class="avatar" style="background:rgba(232,25,44,0.15);color:var(--red);width:40px;height:40px;font-size:13px;">${initials}</div>
+          <div class="avatar" style="background:rgba(232,25,44,0.15);color:var(--red);width:40px;height:40px;font-size:13px;">${escapeHtml(initials)}</div>
           <div class="contact-info">
-            <div class="contact-name">${friend.name}</div>
-            <div class="contact-preview">@${friend.username}</div>
+            <div class="contact-name">${escapeHtml(friend.name)}</div>
+            <div class="contact-preview">${unread.has(friend.email) ? "New message" : "@" + escapeHtml(friend.username)}</div>
           </div>`;
         div.onclick = function(){
           document.querySelectorAll('.contact-item').forEach(c=>c.classList.remove('active'));
@@ -688,7 +695,7 @@ function showRequestsPanel(){
     const div = document.createElement('div');
     div.id = id; div.className = 'req-card';
     const p = document.createElement('p');
-    p.innerHTML = `🤝 <strong>${req.name}</strong> (@${req.username}) wants to be your friend!`;
+    p.innerHTML = `🤝 <strong>${escapeHtml(req.name)}</strong> (@${escapeHtml(req.username)}) wants to be your friend!`;
     const btn = document.createElement('button');
     btn.className = 'req-accept-btn'; btn.textContent = 'Accept';
     btn.onclick = ()=>acceptFriend(req.email, btn, div);
@@ -754,10 +761,10 @@ function searchUsername(query){
           const div = document.createElement('div');
           div.className = 'search-result';
           div.innerHTML = `
-            <div class="avatar" style="background:rgba(232,25,44,0.15);color:var(--red);width:40px;height:40px;font-size:13px;">${initials}</div>
+            <div class="avatar" style="background:rgba(232,25,44,0.15);color:var(--red);width:40px;height:40px;font-size:13px;">${escapeHtml(initials)}</div>
             <div class="search-result-info">
-              <div class="search-result-name">${u.name}</div>
-              <div class="search-result-username">@${u.username}</div>
+              <div class="search-result-name">${escapeHtml(u.name)}</div>
+              <div class="search-result-username">@${escapeHtml(u.username)}</div>
             </div>`;
           const btn = document.createElement('button');
           btn.className = 'btn-add-small'; btn.textContent = '+ Add';
@@ -810,6 +817,13 @@ socket.on('connect', function(){
 });
 
 socket.on('message', data=>{
+  remember(data.sender_email, data.text, 'received');
+  // Never show one friend's message inside another friend's chat
+  if(data.sender_email !== currentChatEmail){
+    unread.add(data.sender_email);
+    loadFriends();
+    return;
+  }
   addMessage(data.text, 'received');
   if(aiOn) setTimeout(()=>getAISuggestions(data.text), 400);
 });

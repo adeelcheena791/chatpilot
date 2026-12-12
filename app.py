@@ -1,21 +1,54 @@
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from flask_socketio import SocketIO, emit, join_room, leave_room
-import json, os, hashlib, uuid, time, threading, webbrowser
+import hashlib, hmac, json, os, secrets, threading, time, uuid, webbrowser
+from werkzeug.security import check_password_hash, generate_password_hash
 from dotenv import load_dotenv
 load_dotenv()
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'chatpilot_secret_2024'
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
+SECRET_KEY = os.environ.get('SECRET_KEY')
+if not SECRET_KEY:
+    SECRET_KEY = secrets.token_hex(32)
+    print('SECRET_KEY is not set: using a temporary one, so logins reset on restart.')
+app.config.update(
+    SECRET_KEY=SECRET_KEY,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=bool(os.environ.get('RENDER')),  # Render serves HTTPS
+)
+socketio = SocketIO(app, async_mode='threading')  # same-origin connections only
 
 # ── SUPABASE ──
 from supabase import create_client
 SUPABASE_URL = os.environ.get('SUPABASE_URL', '')
-SUPABASE_KEY = os.environ.get('SUPABASE_ANON_KEY', '')
+SUPABASE_KEY = os.environ.get('SUPABASE_SERVICE_KEY') or os.environ.get('SUPABASE_ANON_KEY', '')
 db = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-def hash_password(password):
-    return hashlib.sha256(password.encode()).hexdigest()
+MAX_MESSAGE_CHARS = 4000
+
+def is_legacy_hash(stored):
+    """Accounts created before salted hashing stored a bare SHA-256 hex digest."""
+    return len(stored) == 64 and '$' not in stored
+
+def verify_password(stored, password):
+    if is_legacy_hash(stored):
+        return hmac.compare_digest(stored, hashlib.sha256(password.encode()).hexdigest())
+    return check_password_hash(stored, password)
+
+def are_friends(email, other_email):
+    result = db.table('friends').select('friend_email').eq('user_email', email).eq('friend_email', other_email).execute()
+    return bool(result.data)
+
+def parse_suggestions(text):
+    """Read the model's JSON array of replies; raise ValueError if it is not usable."""
+    start, end = text.find('['), text.rfind(']')
+    if start == -1 or end < start:
+        raise ValueError('no JSON array in model output')
+    items = json.loads(text[start:end + 1])
+    suggestions = [s.strip() for s in items if isinstance(s, str) and s.strip()][:3]
+    if not suggestions:
+        raise ValueError('model returned no suggestions')
+    return suggestions
 
 # ── PAGES ──
 @app.route('/')
@@ -53,8 +86,13 @@ def login():
         if not result.data:
             return jsonify({'success': False, 'message': 'Invalid email or password.'})
         user = result.data[0]
-        if user['password'] != hash_password(password):
+        if not verify_password(user['password'], password):
             return jsonify({'success': False, 'message': 'Invalid email or password.'})
+        if is_legacy_hash(user['password']):
+            try:
+                db.table('users').update({'password': generate_password_hash(password)}).eq('email', email).execute()
+            except Exception as e:
+                print(f"Password hash upgrade failed: {e}")
         session['user'] = {'email': email, 'name': user['name'], 'username': user['username']}
         return jsonify({'success': True})
     except Exception as e:
@@ -87,7 +125,7 @@ def register():
             'email': email,
             'name': name,
             'username': username,
-            'password': hash_password(password),
+            'password': generate_password_hash(password),
             'profile_id': profile_id
         }).execute()
         session['user'] = {'email': email, 'name': name, 'username': username}
@@ -105,6 +143,8 @@ def logout():
 @app.route('/get_suggestions', methods=['POST'])
 def get_suggestions():
     import urllib.request
+    if 'user' not in session:
+        return jsonify({'suggestions': [], 'message': 'Not logged in'}), 401
     data = request.get_json()
     messages = data.get('messages', [])
     tone = data.get('tone', 'friend')
@@ -117,7 +157,7 @@ def get_suggestions():
 
     tone_desc = tone_instructions.get(tone, tone_instructions['friend'])
     chat_history = '\n'.join([
-        f"{'Me' if m['role'] == 'assistant' else 'Them'}: {m['content']}"
+        f"{'Me' if m['role'] == 'assistant' else 'Them'}: {str(m['content'])[:MAX_MESSAGE_CHARS]}"
         for m in messages[-10:]
     ])
 
@@ -161,19 +201,15 @@ Example format: ["reply one", "reply two", "reply three"]"""
         with urllib.request.urlopen(req, timeout=15) as resp:
             result = json.loads(resp.read())
             text = result['choices'][0]['message']['content'].strip()
-            text = text.replace('```json', '').replace('```', '').strip()
-            suggestions = json.loads(text)
-            return jsonify({'suggestions': suggestions})
+            return jsonify({'suggestions': parse_suggestions(text)})
     except Exception as e:
-        import traceback
-        print(f"❌ AI Error: {e}")
-        print(traceback.format_exc())
+        print(f"AI error, using fallback replies: {e}")
         fallbacks = {
             'friend': ["Sounds good! 🙌", "Can't make it 😅", "Tell me more 👀"],
             'teacher': ["Thank you, I will do that.", "Could you clarify please?", "I understand, thank you."],
             'business': ["Understood, I'll get on it.", "Could we schedule a call?", "Thank you for the update."]
         }
-        return jsonify({'suggestions': fallbacks.get(tone, fallbacks['friend'])})
+        return jsonify({'suggestions': fallbacks.get(tone, fallbacks['friend']), 'fallback': True})
 
 # ── FRIENDS ──
 @app.route('/search_user')
@@ -183,10 +219,10 @@ def search_user():
     query = request.args.get('q', '').lower().strip()
     current_email = session['user']['email']
     try:
-        result = db.table('users').select('name, username, profile_id').execute()
+        result = db.table('users').select('name, username, profile_id, email').execute()
         users = result.data
         filtered = [
-            u for u in users
+            {k: u[k] for k in ('name', 'username', 'profile_id')} for u in users
             if u.get('username') and (query in u['username'].lower() or query in u['name'].lower())
             and u.get('email', '') != current_email
         ]
@@ -200,7 +236,7 @@ def add_friend_page(profile_id):
     if 'user' not in session:
         return redirect(url_for('login_page'))
     try:
-        result = db.table('users').select('*').eq('profile_id', profile_id).execute()
+        result = db.table('users').select('name, username, profile_id').eq('profile_id', profile_id).execute()
         if not result.data:
             return "User not found!", 404
         target_user = result.data[0]
@@ -265,6 +301,10 @@ def accept_friend():
     friend_email = data.get('email')
     current_email = session['user']['email']
     try:
+        # Only a request that was really sent to this user can be accepted
+        pending = db.table('friend_requests').select('from_email').eq('from_email', friend_email).eq('to_email', current_email).execute()
+        if not pending.data:
+            return jsonify({'success': False, 'message': 'No such friend request.'}), 403
         # Add both as friends
         db.table('friends').insert({'user_email': current_email, 'friend_email': friend_email}).execute()
         db.table('friends').insert({'user_email': friend_email, 'friend_email': current_email}).execute()
@@ -312,11 +352,11 @@ def on_connect():
     if 'user' in session:
         my_email = session['user']['email']
         join_room(my_email)
-        print(f"✅ {my_email} connected")
+        print("Client connected")
 
 @socketio.on('disconnect')
 def on_disconnect():
-    print(f"❌ Client disconnected")
+    print("Client disconnected")
 
 @socketio.on('join')
 def on_join(data):
@@ -330,11 +370,16 @@ def on_message(data):
         return
     my_email = session['user']['email']
     friend_email = data.get('room', '')
-    sender_name = session['user']['name']
-    text = data.get('text', '')
-    if friend_email and friend_email != my_email:
-        emit('message', {'text': text, 'sender': sender_name}, to=friend_email)
-        print(f"📨 {my_email} → {friend_email}: {text}")
+    text = str(data.get('text', '')).strip()[:MAX_MESSAGE_CHARS]
+    if not text or not friend_email or friend_email == my_email:
+        return
+    if not are_friends(my_email, friend_email):
+        return
+    emit('message', {
+        'text': text,
+        'sender': session['user']['name'],
+        'sender_email': my_email,
+    }, to=friend_email)
 
 # ── RUN ──
 if __name__ == '__main__':
