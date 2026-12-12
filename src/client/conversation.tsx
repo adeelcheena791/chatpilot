@@ -151,7 +151,7 @@ function linked(text: string) {
 
 function Voice({ src, seconds, seed }: { src: string; seconds: number; seed: string }) {
   const audio = useRef<HTMLAudioElement>(null), playing = useSignal(false), at = useSignal(0);
-  const bars = [...seed.replace(/-/g, "")].slice(0, 26).map(c => 25 + parseInt(c, 16) * 5);
+  const bars = [...seed.replace(/-/g, "")].slice(0, 20).map(c => 25 + parseInt(c, 16) * 5);
   return (
     <span class="voice">
       <button type="button" aria-label={playing.value ? "Pause" : `Play voice message, ${length(seconds)}`} onClick={() => { const a = audio.current!; if (a.paused) a.play().catch(() => problem(new Error("This voice message cannot be played in this browser."))); else a.pause(); }}><Icon name={playing.value ? "pause" : "play"} /></button>
