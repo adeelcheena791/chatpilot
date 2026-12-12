@@ -2,6 +2,8 @@
 
 A full-stack chat app for friends who live in different time zones. Every chat shows the sky where your friend is right now, so you know if it is a good time to call.
 
+**Live: [chatpilot.chatpilot.workers.dev](https://chatpilot.chatpilot.workers.dev)**. No email needed, and you can look around as a guest.
+
 ## What you can do
 
 - **Chat live** one-to-one or in groups: photos, voice messages, replies, reactions, editing, deleting, typing signs and read receipts
@@ -16,7 +18,7 @@ A full-stack chat app for friends who live in different time zones. Every chat s
 | If this happens | ChatPilot does this |
 |---|---|
 | The AI is slow or out of quota | Tries the next model, then shows ready-made replies. Chat is never blocked |
-| Your connection drops | Keeps your message and sends it once when you are back |
+| Your connection drops | Saves your message on your device, even if you close the page, and sends it once when you are back |
 | Your friend is offline | Stores the message and shows it when they return |
 | A call loses its connection | Tries to reconnect for 20 seconds before ending |
 
@@ -90,4 +92,4 @@ npm test
 
 ## Author
 
-Muhammad Adeel, Software Engineering, Zhengzhou University. [GitHub](https://github.com/adeelcheena791)
+Muhammad Adeel, Software Engineering, Zhengzhou University. [GitHub](https://github.com/adeelcheena791), [LinkedIn](https://www.linkedin.com/in/muhammad-adeel-937bb6283), [WhatsApp](https://wa.me/8616638159351)
