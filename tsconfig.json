@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "target": "ES2023", "module": "ESNext", "moduleResolution": "Bundler",
+    "lib": ["ES2024", "DOM", "DOM.Iterable", "DOM.AsyncIterable"], "types": ["node"],
+    "strict": true, "noEmit": true, "skipLibCheck": true, "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true, "jsx": "react-jsx", "jsxImportSource": "preact"
+  },
+  "include": ["src", "tests"],
+  "exclude": ["src/server/worker.ts"]
+}

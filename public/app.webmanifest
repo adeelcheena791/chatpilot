@@ -1,0 +1,9 @@
+{
+  "name": "ChatPilot", "short_name": "ChatPilot", "start_url": "/chats", "display": "standalone",
+  "background_color": "#16204a", "theme_color": "#16204a",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

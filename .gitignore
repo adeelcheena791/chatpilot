@@ -1,7 +1,8 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
 .env
-users.json
-__pycache__/
-*.pyc
-.venv/
-venv/
-.pytest_cache/
+*.db
+*.db-shm
+*.db-wal

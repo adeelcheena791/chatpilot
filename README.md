@@ -1,71 +1,92 @@
-# ChatPilot AI
+# ChatPilot
 
-A real-time chat app where an LLM reads the live conversation and suggests three replies in the tone you choose.
+A full-stack chat app for friends who live in different time zones. Every chat shows the sky where your friend is right now, so you know if it is a good time to call.
 
-**Live demo:** https://chatpilot-hwhr.onrender.com
+## What you can do
 
-## Features
+- **Chat live** one-to-one or in groups: photos, voice messages, replies, reactions, editing, deleting, typing signs and read receipts
+- **Call** friends with voice or video, and share your screen
+- **Post moments** with photos, likes and comments that only friends can see
+- **Set up a profile** with a photo, a status and a personal link that friends can open to add you
+- **Get reply suggestions** in four tones, or talk to Pilot, the AI companion
+- **Look around as a guest**, then turn the guest into a real account without losing the chats
 
-- **Real-time chat** over WebSockets (Flask-SocketIO)
-- **AI reply suggestions** based on the last messages in the chat
-- **Tone control:** Friend, Teacher or Business
-- **Friend system:** search, shareable profile link, requests
-- **Graceful fallback:** preset replies if the model fails or returns unusable output
+## Built to keep working
+
+| If this happens | ChatPilot does this |
+|---|---|
+| The AI is slow or out of quota | Tries the next model, then shows ready-made replies. Chat is never blocked |
+| Your connection drops | Keeps your message and sends it once when you are back |
+| Your friend is offline | Stores the message and shows it when they return |
+| A call loses its connection | Tries to reconnect for 20 seconds before ending |
 
 ## How it works
 
 ```
-message arrives -> recent messages + tone -> OpenRouter LLM -> JSON array is parsed and checked
-                                                                 |-- usable   -> 3 suggestions
-                                                                 '-- unusable -> preset replies for that tone
+Browser (TypeScript, Preact)
+   |  WebSocket: messages, typing, presence, call setup
+   |  HTTP: login, photos, voice messages, AI suggestions
+   v
+Cloudflare Worker -> one Durable Object -> SQLite database
+                                        -> AI models, one after another
+
+Browser <------ WebRTC: sound and video ------> Browser
 ```
 
-## Stack
+All chat rules are in [`src/server/hub.ts`](src/server/hub.ts). It does not know where it runs, so the same code works on Cloudflare ([`worker.ts`](src/server/worker.ts)) and on any computer with Node ([`node.ts`](src/server/node.ts)).
 
-Python, Flask, Flask-SocketIO, Supabase (PostgreSQL), OpenRouter, HTML/CSS/JavaScript, Render.
+## Run it on your computer
 
-## Run locally
+You need Node 24 or newer.
 
 ```bash
 git clone https://github.com/adeelcheena791/chatpilot.git
 cd chatpilot
-pip install -r requirements.txt
-cp .env.example .env    # then fill in your own values
-python app.py
+npm ci
+npm start
 ```
 
-Use Python 3.11 or 3.12 and open http://127.0.0.1:5000.
+Open http://localhost:3000. To try a chat with yourself, open http://127.0.0.1:3000 as a second person.
 
-| Variable | Purpose |
+## Put it online for free
+
+```bash
+npx wrangler login
+npm run deploy
+```
+
+Everything fits Cloudflare's free plan. These optional secrets add more:
+
+| Secret | What it adds |
 |---|---|
-| `SECRET_KEY` | Signs login sessions. If unset, a temporary key is used and logins reset on restart |
-| `SUPABASE_URL` | Supabase project URL |
-| `SUPABASE_SERVICE_KEY` | Server-side database key. `SUPABASE_ANON_KEY` is used if this is unset |
-| `OPENROUTER_API_KEY` | LLM access |
+| `TURN_KEY_ID`, `TURN_KEY_API_TOKEN` | A relay, so calls also connect on strict mobile and office networks |
+| `GEMINI_API_KEY` | Google Gemini as the first AI model to try |
 
-## Security
+Set one with `npx wrangler secret put NAME`.
 
-- Salted password hashes; accounts with older SHA-256 hashes are upgraded at the next login
-- Messages are delivered only between confirmed friends
-- A friend request can be accepted only by the person it was sent to
-- Names are escaped before they are shown in the chat page
-- Row level security should be enabled on the `users`, `friends` and `friend_requests` tables, with the service key used only by the server
+## Safety
+
+- Passwords are salted and hashed with PBKDF2, and only a hash of each login token is stored
+- Only friends can message or call each other, and blocking is immediate
+- Photos and voice messages can be opened only by people in that chat
+- Uploads are checked by content, and location data is removed from photos before they leave your device
+- Logins, messages, uploads and AI requests are rate limited
+
+Messages are stored on the server and are not end-to-end encrypted.
 
 ## Tests
 
 ```bash
-pip install pytest
-python -m pytest -q
+npm run check
+npm test
 ```
 
-Tests use an in-memory database stand-in, so they need no keys or network.
+## Limits
 
-## Known limitations
-
-- Messages are not stored: chat history is lost when the page reloads
-- A message sent to someone who is offline is not delivered later
-- No rate limiting yet
+- Calls are between two people, and ring only while ChatPilot is open
+- The free plan stores up to 5 GB and handles 100,000 requests a day
+- There is no password reset yet, because the app does not ask for an email address
 
 ## Author
 
-Muhammad Adeel, Software Engineering, Zhengzhou University
+Muhammad Adeel, Software Engineering, Zhengzhou University. [GitHub](https://github.com/adeelcheena791)
