@@ -17,14 +17,18 @@ export class UserError extends Error {
 export interface Sockets {
   send(tag: string, text: string): void;
   count(tag: string): number;
-  close(tag: string): void;
+  close(tag: string, code?: number): void;
 }
 
 const DAY = 86_400_000;
 const SESSION_DAYS = 60;
 const REGISTER_LIMIT = 40; // schools, offices and phone networks share one address
-const USER_BYTES = 60 * 1024 * 1024;
-const TOTAL_BYTES = 4 * 1024 * 1024 * 1024; // the free plan stores 5 GB in total
+const MB = 1024 * 1024;
+const USER_BYTES = 30 * MB, GUEST_BYTES = 5 * MB;
+const TOTAL_BYTES = 800 * MB; // one free Durable Object may hold as little as 1 GB, and text needs room too
+/** What one person may do in a day, so that nobody can use up the free plan for everyone. */
+const DAILY = { send: 3000, read: 6000, search: 200, suggest: 40, bot: 60 }, GUEST_DAILY = { send: 400, read: 1500, search: 60, suggest: 10, bot: 15 };
+const AI_PER_DAY = 400;
 const MEDIA_LIMITS = { avatar: 300_000, chat: 1_800_000, moment: 1_200_000 };
 const EMOJI = ["❤️", "👍", "😂", "😮", "😢", "🙏"];
 const BOT_ID = "pilot";
@@ -54,6 +58,19 @@ function timezone(value: unknown): string {
   return "UTC";
 }
 
+function displayName(value: unknown): string {
+  const name = text(value, 40, "Name").replace(/\s+/g, " ");
+  if (name.toLowerCase() === "pilot") throw new UserError("That name belongs to the AI companion. Choose another one.");
+  return name;
+}
+/** One home has a whole block of IPv6 addresses, so all of them count as one visitor. */
+export function network(ip: string): string {
+  if (!ip.includes(":") || ip.includes(".")) return ip;
+  const [head, tail] = ip.split("::"), left = head.split(":").filter(Boolean), right = (tail ?? "").split(":").filter(Boolean);
+  const whole = tail === undefined ? left : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right];
+  return whole.slice(0, 4).map(part => part.replace(/^0+(?=.)/, "")).join(":");
+}
+
 /** Check the first bytes of a file, because the browser's claim about its type cannot be trusted. */
 export function sniff(data: Uint8Array): string | null {
   const at = (offset: number, ascii: string) => [...ascii].every((c, i) => data[offset + i] === c.charCodeAt(0));
@@ -72,6 +89,7 @@ export class Hub {
   private env: AiEnv;
   private later: (work: Promise<unknown>) => void;
   private buckets = new Map<string, { count: number; reset: number }>();
+  private days = new Map<string, { day: number; used: number }>();
 
   constructor(db: Db, sockets: Sockets, env: AiEnv, later: (work: Promise<unknown>) => void) {
     this.db = db;
@@ -88,20 +106,52 @@ export class Hub {
   /** Allow `max` actions per `seconds` for one key. Kept in memory only. */
   limit(key: string, max: number, seconds: number, message = "You are going too fast. Wait a moment and try again."): void {
     const now = Date.now();
-    if (this.buckets.size > 10_000) this.buckets.clear();
+    if (this.buckets.size > 10_000) for (const [old, { reset }] of this.buckets) if (reset < now) this.buckets.delete(old);
     const bucket = this.buckets.get(key);
     if (!bucket || bucket.reset < now) this.buckets.set(key, { count: 1, reset: now + seconds * 1000 });
     else if (++bucket.count > max) throw new UserError(message, 429);
   }
 
+  /** Count something for a day. The total is saved every `step` times, because each save costs a database write. */
+  private spend(name: string, max: number, step: number): boolean {
+    const day = Math.floor(Date.now() / DAY);
+    let entry = this.days.get(name);
+    if (entry?.day !== day) {
+      const saved = this.db.get("SELECT used FROM daily WHERE name = ? AND day = ?", name, day);
+      if (this.days.size > 20_000) this.days.clear();
+      this.days.set(name, entry = { day, used: saved?.used ?? 0 });
+    }
+    if (entry.used >= max) return false;
+    if (++entry.used % step === 0) this.db.run("INSERT OR REPLACE INTO daily (name, day, used) VALUES (?, ?, ?)", name, day, entry.used);
+    return true;
+  }
+  private allowance(user: string, kind: keyof typeof DAILY, step: number): boolean {
+    const guest = this.db.get("SELECT guest FROM users WHERE id = ?", user)?.guest;
+    return this.spend(`${kind}:${user}`, (guest ? GUEST_DAILY : DAILY)[kind], step);
+  }
+  private perDay(user: string, kind: "send" | "read" | "search"): void {
+    if (!this.allowance(user, kind, kind === "search" ? 5 : 25)) throw new UserError("You reached today's limit. It resets at midnight UTC.", 403);
+  }
+  /** New accounts from one network in a day. Saved, because the limits in memory start again when the app was idle. */
+  private newVisitor(ip: string): void {
+    if (!this.spend(`new:${ip}`, 200, 1)) throw new UserError("Too many new accounts from this network today. Try again tomorrow.", 429);
+  }
+  /** Hashing a password holds up everyone else for a moment, so only a few may run in each second. */
+  private beforeHashing(): void {
+    this.limit("hashing", 40, 10, "Many people are signing in right now. Try again in a few seconds.");
+  }
+
   // ---------- Accounts ----------
   async register(input: Input, ip: string): Promise<string> {
+    ip = network(ip);
     this.limit(`register:${ip}`, REGISTER_LIMIT, 3600, "Too many new accounts from this network. Try again in an hour.");
     const username = text(input.username, 20, "Username").toLowerCase();
-    if (!USERNAME.test(username)) throw new UserError("A username needs 3 to 20 letters, numbers or underscores.");
-    const name = text(input.name, 40, "Name");
+    if (!USERNAME.test(username) || username.startsWith("guest_")) throw new UserError("A username needs 3 to 20 letters, numbers or underscores.");
+    const name = displayName(input.name);
     const password = this.newPassword(input.password);
     if (this.db.get("SELECT 1 FROM users WHERE username = ?", username)) throw new UserError("That username is taken. Try another one.", 409);
+    this.newVisitor(ip);
+    this.beforeHashing();
     const pass = await hashPassword(password);
     // Checked again because another visitor may have taken the name while the password was hashed.
     if (this.db.get("SELECT 1 FROM users WHERE username = ?", username)) throw new UserError("That username is taken. Try another one.", 409);
@@ -109,8 +159,11 @@ export class Hub {
   }
 
   async guest(input: Input, ip: string): Promise<string> {
-    this.limit(`guest:${ip}`, 10, 3600, "Too many guest visits from this network. Create an account instead.");
-    const number = crypto.getRandomValues(new Uint32Array(1))[0] % 900_000 + 100_000;
+    this.limit(`guest:${network(ip)}`, 10, 3600, "Too many guest visits from this network. Create an account instead.");
+    this.newVisitor(network(ip));
+    let number: number;
+    do number = crypto.getRandomValues(new Uint32Array(1))[0] % 900_000 + 100_000;
+    while (this.db.get("SELECT 1 FROM users WHERE username = ?", `guest_${number}`));
     const user = this.createUser({ username: `guest_${number}`, name: `Guest ${number}`, pass: null, tz: timezone(input.tz), guest: 1 });
     return this.startSession(user);
   }
@@ -135,12 +188,20 @@ export class Hub {
   }
 
   async login(input: Input, ip: string): Promise<string> {
+    ip = network(ip);
     const username = text(input.username, 20, "Username").toLowerCase();
     const slow = "Too many login attempts. Wait 15 minutes and try again.";
     this.limit(`login:${ip}`, 40, 900, slow);
     this.limit(`login:${ip}:${username}`, 8, 900, slow);
     const row = this.db.get("SELECT id, pass FROM users WHERE username = ? AND bot = 0", username);
-    if (!await checkPassword(String(input.password ?? ""), row?.pass ?? null)) throw new UserError("That username or password is not right.", 401);
+    const wrong = `wrong:${row?.id}`, day = Math.floor(Date.now() / DAY);
+    const misses = row ? this.db.get("SELECT used FROM daily WHERE name = ? AND day = ?", wrong, day)?.used ?? 0 : 0;
+    if (misses >= 100) throw new UserError("Too many wrong passwords for this account today. Try again tomorrow.", 429);
+    this.beforeHashing();
+    const right = await checkPassword(String(input.password ?? "").slice(0, 200), row?.pass ?? null);
+    if (!right && row) this.spend(wrong, 100, 1);
+    // Read again, because the password may have been changed while this one was checked.
+    if (!right || this.db.get("SELECT pass FROM users WHERE id = ?", row!.id)?.pass !== row!.pass) throw new UserError("That username or password is not right.", 401);
     return this.startSession(row!.id);
   }
 
@@ -171,6 +232,12 @@ export class Hub {
     if (this.sockets.count(user) > 0) return;
     this.db.run("UPDATE users SET last_seen = ? WHERE id = ?", Date.now(), user);
     this.presence(user, false);
+    // Stop the ringing when the caller is gone. The wait covers a short break in the connection.
+    if (!this.db.get("SELECT 1 FROM calls WHERE caller = ? AND state = 'ringing'", user)) return;
+    this.later(new Promise<void>(done => setTimeout(() => {
+      if (this.sockets.count(user) === 0) this.endRinging(user, 0);
+      done();
+    }, 8000)));
   }
   private presence(user: string, online: boolean): void {
     this.push(this.contacts(user), { ev: "presence", userId: user, online, lastSeen: Date.now() });
@@ -182,19 +249,27 @@ export class Hub {
 
   /** Run one request from a browser connection and return the line to send back. */
   async receive(user: string, session: string, line: string): Promise<string | null> {
+    // Counted first, so a flood of messages never reaches the database.
+    try { this.limit(`op:${user}`, 300, 30); } catch {
+      try { this.limit(`flood:${user}`, 200, 30); } catch { this.sockets.close(`s:${session}`, 1008); return null; }
+      try { return JSON.stringify({ n: JSON.parse(line).n, ok: false, status: 429, error: "You are going too fast. Wait a moment and try again." }); } catch { return null; }
+    }
     let request: { n?: unknown; op?: unknown; data?: unknown };
     try { request = JSON.parse(line); } catch { return null; }
     const { n, op } = request ?? {};
     const data = (request?.data && typeof request.data === "object" ? request.data : {}) as Input;
     try {
-      if (!this.db.get("SELECT 1 FROM users WHERE id = ?", user)) throw new UserError("This account no longer exists.", 401);
-      this.limit(`op:${user}`, 300, 30);
+      if (!this.db.get("SELECT 1 FROM sessions WHERE token = ? AND user_id = ? AND expires > ?", session, user, Date.now())) {
+        this.sockets.close(`s:${session}`);
+        throw new UserError("You are logged out. Log in again.", 401);
+      }
+      if (["sync", "messages", "moments", "moment_get"].includes(String(op))) this.perDay(user, "read");
       const handler = typeof op === "string" && Object.hasOwn(this.ops, op) ? this.ops[op] : null;
       if (!handler) throw new UserError("This version of the app is out of date. Reload the page.");
       return JSON.stringify({ n, ok: true, data: (await handler(user, data, session)) ?? null });
     } catch (error) {
       if (!(error instanceof UserError)) console.error("request failed", op, error);
-      return JSON.stringify({ n, ok: false, error: error instanceof UserError ? error.message : "Something went wrong. Try again." });
+      return JSON.stringify({ n, ok: false, status: error instanceof UserError ? error.status : 500, error: error instanceof UserError ? error.message : "Something went wrong. Try again." });
     }
   }
 
@@ -204,8 +279,10 @@ export class Hub {
     request: (user, d) => this.request(user, d),
     respond: (user, d) => this.respond(user, id(d.userId), d.accept === true),
     cancel: (user, d) => {
-      this.db.run("DELETE FROM requests WHERE from_id = ? AND to_id = ?", user, id(d.userId));
-      this.pushPeople(user, id(d.userId));
+      const to = id(d.userId);
+      if (!this.db.get("SELECT 1 FROM requests WHERE from_id = ? AND to_id = ?", user, to)) return;
+      this.db.run("DELETE FROM requests WHERE from_id = ? AND to_id = ?", user, to);
+      this.pushPeople(user, to);
     },
     unfriend: (user, d) => this.unfriend(user, id(d.userId)),
     block: (user, d) => this.block(user, id(d.userId)),
@@ -221,7 +298,7 @@ export class Hub {
     react: (user, d) => this.react(user, d),
     read: (user, d) => this.read(user, d),
     typing: (user, d) => {
-      const chat = this.mustBeMember(user, id(d.chatId));
+      const chat = this.mustBeAbleToWrite(user, id(d.chatId));
       this.push(this.memberIds(chat.id).filter(u => u !== user), { ev: "typing", chatId: chat.id, userId: user });
     },
     profile: (user, d) => this.updateProfile(user, d),
@@ -229,6 +306,7 @@ export class Hub {
     claim: (user, d) => this.claim(user, d),
     leave: (user, d) => this.deleteAccount(user, d),
     moments: (user, d) => this.moments(user, d),
+    moment_get: (user, d) => { this.limit(`moment_get:${user}`, 120, 60); return this.momentView(this.visibleMoment(user, id(d.momentId)), user); },
     moment: (user, d) => this.postMoment(user, d),
     moment_delete: (user, d) => this.deleteMoment(user, id(d.momentId)),
     like: (user, d) => this.like(user, d),
@@ -265,7 +343,9 @@ export class Hub {
     const shared = this.db.all(
       `SELECT DISTINCT o.user_id AS id FROM members m JOIN chats c ON c.id = m.chat_id AND c.kind = 'group'
        JOIN members o ON o.chat_id = m.chat_id WHERE m.user_id = ? AND o.user_id != ?`, user, user);
-    return new Set([...this.friendIds(user), ...shared.map(r => r.id)]);
+    const all = new Set<string>([...this.friendIds(user), ...shared.map(r => r.id)]);
+    for (const r of this.db.all("SELECT blocked_id AS id FROM blocks WHERE user_id = ? UNION SELECT user_id FROM blocks WHERE blocked_id = ?", user, user)) all.delete(r.id);
+    return all;
   }
   private me(user: string): Me {
     const row = this.user(user);
@@ -283,17 +363,19 @@ export class Hub {
     for (const user of users) if (user !== BOT_ID) this.push([user], { ev: "people", ...this.people(user) });
   }
   private sync(user: string): Sync {
+    this.endRinging(user, 60_000);
     const chats = this.db.all("SELECT c.* FROM members m JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ?", user);
     return { me: this.me(user), ...this.people(user), chats: chats.map(c => this.chatView(c, user)) };
   }
 
   private search(user: string, d: Input): User[] {
     this.limit(`search:${user}`, 40, 60);
-    const query = text(d.query, 40, "Search").toLowerCase().replace(/^@/, "").replace(/[\\%_]/g, "\\$&");
+    this.perDay(user, "search");
+    const query = text(d.query, 40, "Search").toLowerCase().replace(/^@/, "");
     return this.db.all(
-      `SELECT * FROM users WHERE bot = 0 AND id != ? AND (username LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\')
+      `SELECT * FROM users WHERE bot = 0 AND id != ? AND (substr(username, 1, length(?)) = ? OR substr(name, 1, length(?)) = ? COLLATE NOCASE)
        AND id NOT IN (SELECT user_id FROM blocks WHERE blocked_id = ?) ORDER BY username = ? DESC, guest, username LIMIT 20`,
-      user, `${query}%`, `${query}%`, user, query).map(r => this.view(r, this.areFriends(user, r.id)));
+      user, query, query, query, query, user, query).map(r => this.view(r, this.areFriends(user, r.id)));
   }
 
   private request(user: string, d: Input) {
@@ -303,7 +385,7 @@ export class Hub {
     if (!target || this.db.get("SELECT 1 FROM blocks WHERE user_id = ? AND blocked_id = ?", target, user)) throw new UserError("Nobody has that username.", 404);
     if (target === user) throw new UserError("That is your own username.");
     if (this.areFriends(user, target)) throw new UserError("You are already friends.");
-    this.db.run("DELETE FROM blocks WHERE user_id = ? AND blocked_id = ?", user, target);
+    if (this.blockedEitherWay(user, target)) throw new UserError("You blocked this person. Unblock them on your profile page first.");
     if (this.db.get("SELECT 1 FROM requests WHERE from_id = ? AND to_id = ?", target, user)) return this.respond(user, target, true);
     this.db.run("INSERT OR IGNORE INTO requests (from_id, to_id, created) VALUES (?, ?, ?)", user, target, Date.now());
     this.pushPeople(user, target);
@@ -325,7 +407,9 @@ export class Hub {
   }
   private unfriend(user: string, other: string) {
     if (other === BOT_ID) throw new UserError("Pilot stays with you, but you can ignore it.");
+    if (!this.areFriends(user, other)) return;
     this.db.run("DELETE FROM friends WHERE (a = ? AND b = ?) OR (a = ? AND b = ?)", user, other, other, user);
+    this.dropCalls(user, other);
     this.pushPeople(user, other);
   }
   private block(user: string, other: string): Me {
@@ -336,6 +420,7 @@ export class Hub {
       this.db.run("DELETE FROM requests WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)", user, other, other, user);
       this.db.run("DELETE FROM friends WHERE (a = ? AND b = ?) OR (a = ? AND b = ?)", user, other, other, user);
     });
+    this.dropCalls(user, other);
     this.pushPeople(user, other);
     return this.me(user);
   }
@@ -373,7 +458,7 @@ export class Hub {
     const since = this.db.get("SELECT since FROM members WHERE chat_id = ? AND user_id = ?", chat.id, viewer)?.since ?? 0;
     const last = this.db.get("SELECT * FROM messages WHERE chat_id = ? AND seq > ? ORDER BY seq DESC LIMIT 1", chat.id, since);
     // After an unfriend or block the old chat stays readable, but no longer shows presence or status.
-    const close = (person: string) => chat.kind === "group" || person === viewer || this.areFriends(viewer, person);
+    const close = (person: string) => person === viewer || (chat.kind === "group" ? !this.blockedEitherWay(viewer, person) : this.areFriends(viewer, person));
     return {
       id: chat.id, kind: chat.kind, name: chat.name, owner: chat.owner, created: chat.created, lastSeq: chat.last_seq,
       members: members.map(m => ({ user: this.view(m, close(m.id)), read: m.read_seq })), last: last ? this.messageView(last) : null,
@@ -412,8 +497,10 @@ export class Hub {
     const current = this.memberIds(chat.id);
     const added = this.friendList(user, d.members, 50 - current.length).filter(u => !current.includes(u));
     if (!added.length) return;
+    if (added.some(person => current.some(member => this.blockedEitherWay(person, member)))) throw new UserError("Someone you chose cannot join this group.", 403);
     this.db.tx(() => {
       // New members see messages from now on, not the older conversation.
+      for (const member of added) this.db.run("DELETE FROM left_groups WHERE user_id = ? AND chat_id = ?", member, chat.id);
       for (const member of added) this.db.run("INSERT INTO members (chat_id, user_id, since, read_seq) VALUES (?, ?, ?, ?)", chat.id, member, chat.last_seq, chat.last_seq);
     });
     this.announce(chat.id, user, `added ${added.map(u => this.user(u).name).join(", ")}`);
@@ -424,6 +511,7 @@ export class Hub {
     if (chat.kind !== "group") throw new UserError("You can only leave groups.");
     this.announce(chatId, user, "left the group");
     this.db.run("DELETE FROM members WHERE chat_id = ? AND user_id = ?", chatId, user);
+    this.db.run("INSERT OR IGNORE INTO left_groups (user_id, chat_id) VALUES (?, ?)", user, chatId);
     this.push([user], { ev: "chat_removed", chatId });
     const rest = this.memberIds(chatId);
     if (!rest.length) this.dropChat(chatId);
@@ -436,7 +524,7 @@ export class Hub {
     this.db.tx(() => {
       this.dropMedia("scope = 'chat' AND ref = ?", chatId);
       this.db.run("DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)", chatId);
-      for (const table of ["messages", "members", "calls"]) this.db.run(`DELETE FROM ${table} WHERE chat_id = ?`, chatId);
+      for (const table of ["messages", "members", "calls", "left_groups"]) this.db.run(`DELETE FROM ${table} WHERE chat_id = ?`, chatId);
       this.db.run("DELETE FROM chats WHERE id = ?", chatId);
     });
   }
@@ -477,6 +565,7 @@ export class Hub {
       if (existing.user_id !== user || existing.chat_id !== chat.id) throw new UserError("Something in this request is not valid.");
       return this.messageView(existing);
     }
+    this.perDay(user, "send");
     const kind = d.kind === "photo" || d.kind === "voice" ? d.kind : "text";
     const body = text(d.text, 4000, "Message", kind === "text");
     let replyTo: string | null = null;
@@ -501,12 +590,12 @@ export class Hub {
   }
 
   private async answerAsBot(chatId: string, user: string) {
-    try { this.limit(`bot:${user}`, 80, 86_400); } catch { return; }
+    const env = this.allowance(user, "bot", 1) && this.spend("ai", AI_PER_DAY, 5) ? this.env : { AI_OFF: "1" };
     this.push([user], { ev: "read", chatId, userId: BOT_ID, seq: this.db.get("SELECT last_seq FROM chats WHERE id = ?", chatId)!.last_seq });
     this.push([user], { ev: "typing", chatId, userId: BOT_ID });
     const history = this.db.all("SELECT user_id, kind, text FROM messages WHERE chat_id = ? AND deleted = 0 AND kind != 'system' ORDER BY seq DESC LIMIT 14", chatId)
       .reverse().map(m => ({ mine: m.user_id === BOT_ID, text: m.text || `[${m.kind}]` }));
-    const reply = await botReply(this.env, this.user(user).name, history);
+    const reply = await botReply(env, this.user(user).name, history);
     if (!this.db.get("SELECT 1 FROM chats WHERE id = ?", chatId)) return; // the account was deleted meanwhile
     const message = this.db.tx(() => this.insertMessage(chatId, BOT_ID, crypto.randomUUID(), "text", reply));
     this.push([user], { ev: "message", message });
@@ -521,21 +610,24 @@ export class Hub {
   private ownMessage(user: string, messageId: string): Row {
     const row = this.db.get("SELECT * FROM messages WHERE id = ?", messageId);
     if (!row || row.user_id !== user || row.deleted || !["text", "photo", "voice"].includes(row.kind)) throw new UserError("You can only change your own messages.", 403);
-    this.mustBeMember(user, row.chat_id);
     return row;
   }
   private pushUpdate(messageId: string): void {
     const row = this.db.get("SELECT * FROM messages WHERE id = ?", messageId)!;
-    this.push(this.memberIds(row.chat_id), { ev: "message_update", message: this.messageView(row) });
+    // People who joined a group later must not receive messages from before they joined.
+    const allowed = this.db.all("SELECT user_id FROM members WHERE chat_id = ? AND since < ?", row.chat_id, row.seq).map(r => r.user_id);
+    this.push(allowed, { ev: "message_update", message: this.messageView(row) });
   }
   private edit(user: string, d: Input) {
     const row = this.ownMessage(user, id(d.messageId));
+    this.mustBeAbleToWrite(user, row.chat_id);
     if (row.kind !== "text") throw new UserError("Only text messages can be edited.");
     this.db.run("UPDATE messages SET text = ?, edited = 1 WHERE id = ?", text(d.text, 4000, "Message"), row.id);
     this.pushUpdate(row.id);
   }
   private remove(user: string, messageId: string) {
     const row = this.ownMessage(user, messageId);
+    this.mustBeMember(user, row.chat_id);
     this.db.tx(() => {
       this.db.run("UPDATE messages SET text = '', media = NULL, meta = NULL, deleted = 1 WHERE id = ?", row.id);
       this.db.run("DELETE FROM reactions WHERE message_id = ?", row.id);
@@ -546,7 +638,7 @@ export class Hub {
   private react(user: string, d: Input) {
     const row = this.db.get("SELECT * FROM messages WHERE id = ? AND deleted = 0", id(d.messageId));
     if (!row) throw new UserError("That message is gone.", 404);
-    const chat = this.mustBeMember(user, row.chat_id);
+    const chat = this.mustBeAbleToWrite(user, row.chat_id);
     if (row.seq <= chat.since) throw new UserError("That message is gone.", 404);
     const current = this.db.get("SELECT emoji FROM reactions WHERE message_id = ? AND user_id = ?", row.id, user)?.emoji;
     if (!EMOJI.includes(String(d.emoji))) throw new UserError("That reaction is not available.");
@@ -559,16 +651,21 @@ export class Hub {
     const seq = Math.min(chat.last_seq, Number.isSafeInteger(d.seq) ? Number(d.seq) : 0);
     if (seq <= chat.read_seq) return;
     this.db.run("UPDATE members SET read_seq = ? WHERE chat_id = ? AND user_id = ?", seq, chat.id, user);
-    this.push(this.memberIds(chat.id), { ev: "read", chatId: chat.id, userId: user, seq });
+    const told = this.memberIds(chat.id).filter(u => u === user || (chat.kind === "group" ? !this.blockedEitherWay(user, u) : this.areFriends(user, u)));
+    this.push(told, { ev: "read", chatId: chat.id, userId: user, seq });
   }
 
   async suggest(user: string, d: Input) {
     this.limit(`suggest:${user}`, 12, 60, "That is a lot of suggestions. Wait a minute and try again.");
     const chat = this.mustBeMember(user, id(d.chatId));
     const tone: Tone = ["friendly", "funny", "caring", "formal"].includes(String(d.tone)) ? d.tone as Tone : "friendly";
-    const rows = this.db.all("SELECT m.user_id, m.kind, m.text, u.name FROM messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? AND m.seq > ? AND m.deleted = 0 AND m.kind != 'system' ORDER BY m.seq DESC LIMIT 12", chat.id, chat.since);
-    const transcript = rows.reverse().map(m => `${m.user_id === user ? "ME" : m.name ?? "Someone"}: ${m.text.slice(0, 500) || `[${m.kind}]`}`).join("\n");
-    return suggestReplies(this.env, transcript || "(no messages yet, suggest a way to start the chat)", tone);
+    const rows = this.db.all("SELECT m.user_id, m.kind, m.text FROM messages m WHERE m.chat_id = ? AND m.seq > ? AND m.deleted = 0 AND m.kind != 'system' ORDER BY m.seq DESC LIMIT 12", chat.id, chat.since);
+    // Names are replaced, and each message stays on one line so it cannot pretend to be written by someone else.
+    const friends = [...new Set(rows.map(m => m.user_id).filter(u => u !== user))];
+    const who = (person: string) => person === user ? "ME" : friends.length > 1 ? `FRIEND ${friends.indexOf(person) + 1}` : "FRIEND";
+    const transcript = rows.reverse().map(m => `${who(m.user_id)}: ${m.text.slice(0, 500).replace(/\s+/g, " ") || `[${m.kind}]`}`).join("\n");
+    const env = this.allowance(user, "suggest", 1) && this.spend("ai", AI_PER_DAY, 5) ? this.env : { AI_OFF: "1" };
+    return suggestReplies(env, transcript || "(no messages yet, suggest a way to start the chat)", tone);
   }
 
   // ---------- Photos and voice messages ----------
@@ -579,7 +676,7 @@ export class Hub {
     const type = sniff(data);
     if (!type || (scope !== "chat" && !type.startsWith("image/"))) throw new UserError("That file type is not supported. Use a JPEG, PNG or WebP photo.", 415);
     const used = this.db.get("SELECT COALESCE(SUM(size), 0) AS n FROM media WHERE owner = ?", user)!.n;
-    if (used + data.length > USER_BYTES) throw new UserError("Your storage is full. Delete some photos or voice messages first.", 413);
+    if (used + data.length > (this.user(user).guest ? GUEST_BYTES : USER_BYTES)) throw new UserError("Your storage is full. Delete some photos or voice messages first.", 413);
     const total = this.db.get("SELECT value FROM stats WHERE name = 'media'")?.value ?? 0;
     if (total + data.length > TOTAL_BYTES) throw new UserError("ChatPilot's free storage is full. Text messages still work.", 507);
     const media = crypto.randomUUID();
@@ -609,7 +706,8 @@ export class Hub {
     const row = this.db.get("SELECT owner, scope, ref, type, data FROM media WHERE id = ?", id(mediaId));
     if (!row) return null;
     const allowed = row.owner === user || row.scope === "avatar"
-      || (row.scope === "chat" && row.ref && this.db.get("SELECT 1 FROM members WHERE chat_id = ? AND user_id = ?", row.ref, user))
+      || (row.scope === "chat" && row.ref && this.db.get(
+        "SELECT 1 FROM messages m JOIN members p ON p.chat_id = m.chat_id AND p.user_id = ? WHERE m.media = ? AND m.seq > p.since", user, mediaId))
       || (row.scope === "moment" && row.ref && this.areFriends(user, row.owner));
     return allowed ? { type: row.type, data: row.data } : null;
   }
@@ -619,7 +717,7 @@ export class Hub {
     this.limit(`profile:${user}`, 30, 300);
     this.db.tx(() => {
       const set = (column: "name" | "bio" | "status" | "tz" | "avatar", value: string | null) => this.db.run(`UPDATE users SET ${column} = ? WHERE id = ?`, value, user);
-      if (d.name !== undefined) set("name", text(d.name, 40, "Name"));
+      if (d.name !== undefined) set("name", displayName(d.name));
       if (d.bio !== undefined) set("bio", text(d.bio, 160, "About you", false));
       if (d.status !== undefined) set("status", text(d.status, 60, "Status", false));
       if (d.tz !== undefined) set("tz", timezone(d.tz));
@@ -634,8 +732,10 @@ export class Hub {
   }
   private async changePassword(user: string, d: Input, session: string) {
     this.limit(`password:${user}`, 8, 900, "Too many attempts. Wait 15 minutes and try again.");
-    if (!await checkPassword(String(d.current ?? ""), this.user(user).pass)) throw new UserError("Your current password is not right.", 401);
+    this.beforeHashing();
+    if (!await checkPassword(String(d.current ?? "").slice(0, 200), this.user(user).pass)) throw new UserError("Your current password is not right.", 401);
     const pass = await hashPassword(this.newPassword(d.password));
+    if (!this.db.get("SELECT 1 FROM sessions WHERE token = ?", session)) throw new UserError("You are logged out. Log in again.", 401);
     this.db.run("UPDATE users SET pass = ? WHERE id = ?", pass, user);
     for (const { token } of this.db.all("SELECT token FROM sessions WHERE user_id = ? AND token != ?", user, session)) this.logout(token);
   }
@@ -644,16 +744,23 @@ export class Hub {
     if (!this.user(user).guest) throw new UserError("This account already has a password.");
     const username = text(d.username, 20, "Username").toLowerCase();
     if (!USERNAME.test(username) || username.startsWith("guest_")) throw new UserError("A username needs 3 to 20 letters, numbers or underscores.");
-    const name = text(d.name, 40, "Name"), pass = await hashPassword(this.newPassword(d.password));
+    this.limit(`password:${user}`, 8, 900, "Too many attempts. Wait 15 minutes and try again.");
+    const name = displayName(d.name), password = this.newPassword(d.password);
+    if (this.db.get("SELECT 1 FROM users WHERE username = ? AND id != ?", username, user)) throw new UserError("That username is taken. Try another one.", 409);
+    this.beforeHashing();
+    const pass = await hashPassword(password);
+    if (!this.user(user).guest) throw new UserError("This account already has a password.");
     if (this.db.get("SELECT 1 FROM users WHERE username = ? AND id != ?", username, user)) throw new UserError("That username is taken. Try another one.", 409);
     this.db.run("UPDATE users SET username = ?, name = ?, pass = ?, guest = 0 WHERE id = ?", username, name, pass, user);
     this.push(this.contacts(user), { ev: "user", user: this.view(this.user(user)) });
+    this.push([user], { ev: "me", me: this.me(user) });
     return this.me(user);
   }
   private async deleteAccount(user: string, d: Input) {
     this.limit(`password:${user}`, 8, 900, "Too many attempts. Wait 15 minutes and try again.");
     const row = this.user(user);
-    if (!row.guest && !await checkPassword(String(d.password ?? ""), row.pass)) throw new UserError("That password is not right.", 401);
+    this.beforeHashing();
+    if (!row.guest && !await checkPassword(String(d.password ?? "").slice(0, 200), row.pass)) throw new UserError("That password is not right.", 401);
     this.erase(user);
   }
   private erase(user: string) {
@@ -668,15 +775,22 @@ export class Hub {
         this.announce(chat.id, user, "left the group");
         if (chat.owner === user) this.db.run("UPDATE chats SET owner = ? WHERE id = ?", rest[0], chat.id);
         this.db.run("UPDATE messages SET text = '', media = NULL, meta = NULL, deleted = 1 WHERE chat_id = ? AND user_id = ? AND kind != 'system'", chat.id, user);
+        this.push(rest, { ev: "erased", chatId: chat.id, userId: user });
       }
+    }
+    // Groups this person left earlier still hold their messages.
+    for (const { chat_id } of this.db.all("SELECT chat_id FROM left_groups WHERE user_id = ?", user)) {
+      this.db.run("UPDATE messages SET text = '', media = NULL, meta = NULL, deleted = 1 WHERE chat_id = ? AND user_id = ? AND kind != 'system'", chat_id, user);
+      this.push(this.memberIds(chat_id), { ev: "erased", chatId: chat_id, userId: user });
     }
     this.db.tx(() => {
       this.dropMedia("owner = ?", user);
       for (const table of ["likes", "comments"]) {
         this.db.run(`DELETE FROM ${table} WHERE user_id = ? OR moment_id IN (SELECT id FROM moments WHERE user_id = ?)`, user, user);
       }
-      for (const table of ["moments", "members", "reactions", "sessions"]) this.db.run(`DELETE FROM ${table} WHERE user_id = ?`, user);
-      this.db.run("DELETE FROM friends WHERE a = ? OR b = ?", user, user);
+      for (const table of ["moments", "members", "reactions", "sessions", "left_groups"]) this.db.run(`DELETE FROM ${table} WHERE user_id = ?`, user);
+      for (const friend of this.friendIds(user)) this.db.run("DELETE FROM friends WHERE a = ? AND b = ?", friend, user);
+      this.db.run("DELETE FROM friends WHERE a = ?", user);
       this.db.run("DELETE FROM requests WHERE from_id = ? OR to_id = ?", user, user);
       this.db.run("DELETE FROM blocks WHERE user_id = ? OR blocked_id = ?", user, user);
       this.db.run("DELETE FROM users WHERE id = ?", user);
@@ -694,14 +808,17 @@ export class Hub {
     return row;
   }
   private moments(user: string, d: Input): { moments: Moment[]; more: boolean } {
+    this.limit(`moments:${user}`, 40, 60);
     const before = Number.isSafeInteger(d.before) ? Number(d.before) : Number.MAX_SAFE_INTEGER, size = 15;
     const only = d.userId ? id(d.userId) : null;
     const rows = this.db.all(
       `SELECT * FROM moments WHERE created < ? AND (user_id = ? OR user_id IN (SELECT b FROM friends WHERE a = ?)) ${only ? "AND user_id = ?" : ""} ORDER BY created DESC LIMIT ?`,
       before, user, user, ...(only ? [only] : []), size + 1);
-    // Likes and comments are shown only from people this viewer is friends with, as in a private feed.
     const known = new Set([user, ...this.friendIds(user)]);
-    const moments = rows.slice(0, size).map(row => {
+    return { moments: rows.slice(0, size).map(row => this.momentView(row, user, known)), more: rows.length > size };
+  }
+  private momentView(row: Row, user: string, known = new Set([user, ...this.friendIds(user)])): Moment {
+      // Likes and comments are shown only from people this viewer is friends with, as in a private feed.
       const visible = (person: string) => row.user_id === user || person === row.user_id || known.has(person);
       return {
         id: row.id, user: this.view(this.user(row.user_id)), text: row.text, photos: JSON.parse(row.photos), at: row.created,
@@ -709,8 +826,6 @@ export class Hub {
         comments: this.db.all("SELECT c.id AS comment_id, c.text, c.created AS at, u.* FROM comments c JOIN users u ON u.id = c.user_id WHERE c.moment_id = ? ORDER BY c.created LIMIT 100", row.id)
           .filter(r => visible(r.id)).map(r => ({ id: r.comment_id, text: r.text, at: r.at, user: this.view(r, known.has(r.id)) })),
       };
-    });
-    return { moments, more: rows.length > size };
   }
   private postMoment(user: string, d: Input) {
     this.limit(`moment:${user}`, 20, 3600, "You posted many moments. Try again in an hour.");
@@ -718,7 +833,8 @@ export class Hub {
     const body = text(d.text, 1000, "Moment", photos.length === 0), moment = crypto.randomUUID();
     this.db.tx(() => {
       const saved = photos.map(photo => this.claimMedia(user, photo, "moment", moment, "image/"));
-      this.db.run("INSERT INTO moments (id, user_id, text, photos, created) VALUES (?, ?, ?, ?, ?)", moment, user, body, JSON.stringify(saved), Date.now());
+      this.db.run("INSERT INTO moments (id, user_id, text, photos, created) VALUES (?, ?, ?, ?, ?)", moment, user, body, JSON.stringify(saved),
+        Math.max(Date.now(), (this.db.get("SELECT MAX(created) AS at FROM moments")?.at ?? 0) + 1)); // never the same time twice, so paging misses none
     });
     this.push(this.momentAudience(user), { ev: "moments" });
   }
@@ -730,39 +846,60 @@ export class Hub {
       for (const table of ["likes", "comments"]) this.db.run(`DELETE FROM ${table} WHERE moment_id = ?`, momentId);
       this.db.run("DELETE FROM moments WHERE id = ?", momentId);
     });
-    this.push(this.momentAudience(user), { ev: "moments" });
+    this.push(this.momentAudience(user), { ev: "moments", momentId });
   }
   private like(user: string, d: Input) {
     const row = this.visibleMoment(user, id(d.momentId));
     if (d.on === true) this.db.run("INSERT OR IGNORE INTO likes (moment_id, user_id) VALUES (?, ?)", row.id, user);
     else this.db.run("DELETE FROM likes WHERE moment_id = ? AND user_id = ?", row.id, user);
-    this.push(this.momentAudience(row.user_id), { ev: "moments" });
+    this.push(this.momentAudience(row.user_id), { ev: "moments", momentId: row.id });
   }
   private comment(user: string, d: Input) {
     this.limit(`comment:${user}`, 30, 60);
     const row = this.visibleMoment(user, id(d.momentId));
     this.db.run("INSERT INTO comments (id, moment_id, user_id, text, created) VALUES (?, ?, ?, ?, ?)", crypto.randomUUID(), row.id, user, text(d.text, 500, "Comment"), Date.now());
-    this.push(this.momentAudience(row.user_id), { ev: "moments" });
+    this.push(this.momentAudience(row.user_id), { ev: "moments", momentId: row.id });
   }
   private deleteComment(user: string, commentId: string) {
-    const row = this.db.get("SELECT c.user_id, m.user_id AS owner FROM comments c JOIN moments m ON m.id = c.moment_id WHERE c.id = ?", commentId);
+    const row = this.db.get("SELECT c.user_id, c.moment_id, m.user_id AS owner FROM comments c JOIN moments m ON m.id = c.moment_id WHERE c.id = ?", commentId);
     if (!row || (row.user_id !== user && row.owner !== user)) throw new UserError("You can only delete your own comments.", 403);
     this.db.run("DELETE FROM comments WHERE id = ?", commentId);
-    this.push(this.momentAudience(row.owner), { ev: "moments" });
+    this.push(this.momentAudience(row.owner), { ev: "moments", momentId: row.moment_id });
   }
 
   // ---------- Calls ----------
   // Sound and video travel directly between the two browsers. The server only passes on who is calling
   // and the connection details each browser needs.
-  private callStart(user: string, d: Input): { reachable: boolean } {
+  private callStart(user: string, d: Input): { reachable: boolean; answer?: string } {
     this.limit(`call:${user}`, 20, 300, "You started many calls. Wait a few minutes and try again.");
     const chat = this.mustBeAbleToWrite(user, id(d.chatId)), callId = id(d.callId);
     const callee = this.memberIds(chat.id).find(u => u !== user);
     if (chat.kind !== "direct" || !callee || callee === BOT_ID) throw new UserError("Calls work between two friends.");
+    this.endRinging(user, 60_000);
+    // Both friends pressed call at the same moment, so this person simply answers the call that came first.
+    const crossing = this.db.get("SELECT id FROM calls WHERE caller = ? AND callee = ? AND state = 'ringing' ORDER BY created LIMIT 1", callee, user);
+    if (crossing) return { reachable: true, answer: crossing.id };
     if (this.db.get("SELECT 1 FROM calls WHERE id = ?", callId)) throw new UserError("Something in this request is not valid.");
     this.db.run("INSERT INTO calls (id, chat_id, caller, callee, video, state, created) VALUES (?, ?, ?, ?, ?, 'ringing', ?)", callId, chat.id, user, callee, d.video === true ? 1 : 0, Date.now());
     this.push([callee], { ev: "call", type: "ring", callId, chatId: chat.id, from: this.view(this.user(user)), video: d.video === true });
     return { reachable: this.sockets.count(callee) > 0 };
+  }
+  inCall(user: string): boolean {
+    return !!this.db.get("SELECT 1 FROM calls WHERE caller = ? OR callee = ?", user, user);
+  }
+  /** End calls that nobody answered, for example because the caller's connection was lost. */
+  private endRinging(user: string, olderThan: number) {
+    for (const call of this.db.all("SELECT * FROM calls WHERE (caller = ? OR (callee = ? AND ? > 0)) AND state = 'ringing' AND created <= ?", user, user, olderThan, Date.now() - olderThan)) {
+      this.push([call.caller, call.callee], { ev: "call", type: "end", callId: call.id });
+      this.endCall(call, "missed");
+    }
+  }
+  /** End any call between two people who are no longer friends. */
+  private dropCalls(a: string, b: string) {
+    for (const call of this.db.all("SELECT id FROM calls WHERE (caller = ? AND callee = ?) OR (caller = ? AND callee = ?)", a, b, b, a)) {
+      this.db.run("DELETE FROM calls WHERE id = ?", call.id);
+      this.push([a, b], { ev: "call", type: "end", callId: call.id });
+    }
   }
   private callUpdate(user: string, d: Input) {
     const call = this.db.get("SELECT * FROM calls WHERE id = ? AND (caller = ? OR callee = ?)", id(d.callId), user, user);
@@ -781,7 +918,8 @@ export class Hub {
       this.endCall(call, "missed");
     } else if (d.type === "end") {
       const declined = call.state === "ringing" && user === call.callee;
-      this.push([user, other], { ev: "call", type: declined ? "decline" : "end", callId: call.id });
+      this.push([other], { ev: "call", type: declined ? "decline" : "end", callId: call.id });
+      this.push([user], { ev: "call", type: "end", callId: call.id });
       this.endCall(call, call.state === "active" ? "answered" : declined ? "declined" : "missed");
     }
   }
@@ -798,8 +936,9 @@ export class Hub {
   clean(now = Date.now()) {
     this.db.run("DELETE FROM sessions WHERE expires < ?", now);
     this.db.run("DELETE FROM calls WHERE created < ?", now - DAY / 2);
+    this.db.run("DELETE FROM daily WHERE day < ?", Math.floor(now / DAY));
     this.dropMedia("ref IS NULL AND created < ?", now - DAY);
-    for (const guest of this.db.all("SELECT id FROM users WHERE guest = 1 AND last_seen < ? LIMIT 200", now - 2 * DAY)) {
+    for (const guest of this.db.all("SELECT id FROM users WHERE guest = 1 AND last_seen < ? LIMIT 100", now - 2 * DAY)) {
       if (this.sockets.count(guest.id) === 0) this.erase(guest.id);
     }
   }

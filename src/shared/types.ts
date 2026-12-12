@@ -71,7 +71,9 @@ export type Push =
   | { ev: "chat"; chat: Chat }
   | { ev: "chat_removed"; chatId: string }
   | { ev: "people"; friends: User[]; incoming: User[]; outgoing: User[] }
-  | { ev: "moments" }
+  | { ev: "moments"; momentId?: string }
+  | { ev: "me"; me: Me }
+  | { ev: "erased"; chatId: string; userId: string }
   | { ev: "call"; type: "ring"; callId: string; chatId: string; from: User; video: boolean }
   | { ev: "call"; type: "accept" | "decline" | "end" | "busy" | "taken"; callId: string }
   | { ev: "call"; type: "signal"; callId: string; data: unknown };

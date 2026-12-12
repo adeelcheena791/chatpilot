@@ -5,13 +5,13 @@ import { author } from "./author.ts";
 import { shrink } from "./lib.ts";
 import { shareLink } from "./people.tsx";
 import { ask, http, me, problem, say, signedOut } from "./store.ts";
-import { Avatar, confirmThen, Field, Icon, Link, LocalTime, pickFiles, Sky } from "./ui.tsx";
+import { Avatar, Clock, confirmThen, Field, Icon, Link, LocalTime, pickFiles, Sky } from "./ui.tsx";
 
 const STATUSES = ["Free to talk", "Studying", "At work", "Sleeping, message me", "Travelling"];
 const save = (change: Partial<Me>, done: string) => ask<Me>("profile", change).then(updated => { me.value = updated; say(done); }, problem);
 
 export function Profile() {
-  const mine = me.value!, name = useSignal(mine.name), bio = useSignal(mine.bio), status = useSignal(mine.status), alerts = useSignal("Notification" in window ? Notification.permission : "denied");
+  const mine = me.value!, status = useSignal(mine.status), alerts = useSignal("Notification" in window ? Notification.permission : "denied");
   const changePhoto = () => pickFiles("image/*", false, async ([file]) => {
     if (!file) return;
     try {
@@ -40,11 +40,7 @@ export function Profile() {
       </section>
 
       <section><h2>Profile</h2>
-        <form onSubmit={e => { e.preventDefault(); save({ name: name.value, bio: bio.value }, "Profile saved"); }}>
-          <Field label="Name" value={name.value} maxLength={40} required onInput={e => { name.value = e.currentTarget.value; }} />
-          <label class="field"><span>About you</span><textarea rows={2} maxLength={160} value={bio.value} onInput={e => { bio.value = e.currentTarget.value; }} /></label>
-          <div class="buttons start"><button type="submit" class="primary" disabled={name.value === mine.name && bio.value === mine.bio}>Save profile</button></div>
-        </form></section>
+        <Details key={`${mine.guest}`} /></section>
 
       {alerts.value === "default" && <section><h2>Notifications</h2><p>Hear about messages and calls while ChatPilot is open in another tab.</p>
         <div class="buttons start"><button type="button" class="plain" onClick={() => Notification.requestPermission().then(p => { alerts.value = p; })}>Turn on notifications</button></div></section>}
@@ -53,10 +49,21 @@ export function Profile() {
         <button type="button" class="plain" onClick={() => ask<Me>("unblock", { userId: user.id }).then(v => { me.value = v; }, problem)}>Unblock</button></li>)}</ul></section>}
 
       {!mine.guest && <Password />}
-      <section><h2>Account</h2><p>Messages are private to the people in each chat, and stored on the server so you can read them on any device. They are not end-to-end encrypted. Text in chats where you ask for a suggestion, or talk to Pilot, is sent to an AI service.</p>
+      <section><h2>Account</h2><p>Messages are private to the people in each chat, and stored on the server so you can read them on any device. They are not end-to-end encrypted. When you ask for a suggestion, the last 12 messages go to an AI model at Cloudflare without names. Chats with Pilot go there too.</p>
         <div class="buttons start"><button type="button" class="plain" onClick={() => mine.guest ? confirmThen("Log out? Guest chats cannot be opened again.", "Log out", logOut) : logOut()}>Log out</button><DeleteAccount /></div></section>
       <p><Link to="/about">About ChatPilot and who built it</Link></p>
     </div>
+  );
+}
+
+function Details() {
+  const mine = me.value!, name = useSignal(mine.name), bio = useSignal(mine.bio);
+  return (
+    <form onSubmit={e => { e.preventDefault(); save({ name: name.value, bio: bio.value }, "Profile saved"); }}>
+      <Field label="Name" value={name.value} maxLength={40} required onInput={e => { name.value = e.currentTarget.value; }} />
+      <label class="field"><span>About you</span><textarea rows={2} maxLength={160} dir="auto" value={bio.value} onInput={e => { bio.value = e.currentTarget.value; }} /></label>
+      <div class="buttons start"><button type="submit" class="primary" disabled={name.value === mine.name && bio.value === mine.bio}>Save profile</button></div>
+    </form>
   );
 }
 
@@ -100,9 +107,9 @@ export function About() {
       <p class="lead">A chat app for friends who live under different skies. Each chat shows the sky where your friend is, so you know if it is a good time to call.</p>
       <Sky tz={author.timezone} class="builder">
         <span class="initials" aria-hidden="true">MA</span>
-        <div><h2>{author.name}</h2><p>{author.role}</p><p>Now <LocalTime tz={author.timezone} /></p></div>
+        <div><h2>{author.name}</h2><p>{author.role}</p>{author.places.map(p => <p key={p.name}><Clock tz={p.timezone} /> in {p.name}</p>)}</div>
       </Sky>
-      <p>{author.about}</p>
+      {author.about.map(text => <p key={text}>{text}</p>)}
       <ul class="links">{author.links.map(link => <li key={link.url}><a href={link.url} target="_blank" rel="noopener noreferrer"><strong>{link.label}</strong><span>{link.text}</span></a></li>)}</ul>
       <section><h2>How it is made</h2>
         <dl><dt>Live messages</dt><dd>One open WebSocket for each device. Messages wait on your device when the connection drops, then send themselves.</dd>

@@ -87,6 +87,7 @@ export function Modal({ title, onClose, children, class: extra = "" }: { title: 
 /** Ask before something that cannot be undone. */
 export const question = signal<{ text: string; action: string; run(): void } | null>(null);
 export const confirmThen = (text: string, action: string, run: () => void) => { question.value = { text, action, run }; };
+addEventListener("popstate", () => { question.value = null; });
 export function Question() {
   const q = question.value;
   if (!q) return null;

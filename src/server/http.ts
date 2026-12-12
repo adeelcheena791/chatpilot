@@ -45,7 +45,7 @@ async function iceServers(env: HttpEnv) {
   try {
     const response = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${env.TURN_KEY_ID}/credentials/generate-ice-servers`, {
       method: "POST", headers: { Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ ttl: 14_400 }), signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ ttl: 7200 }), signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) throw new Error(`status ${response.status}`);
     const data: any = await response.json();
@@ -78,7 +78,11 @@ export async function handleApi(request: Request, hub: Hub, env: HttpEnv, ip: st
       return json({ id: hub.upload(session.user, url.searchParams.get("scope") as Scope, await readBody(request, MAX_UPLOAD)) });
     }
     if (post && path === "suggest") return json(await hub.suggest(session.user, await readJson(request)));
-    if (path === "ice") return json(await iceServers(env));
+    if (path === "ice") {
+      if (!hub.inCall(session.user)) throw new UserError("You are not in a call.", 403);
+      hub.limit(`ice:${session.user}`, 40, 3600);
+      return json(await iceServers(env));
+    }
     if (path.startsWith("media/")) {
       const file = hub.media(session.user, path.slice(6));
       if (!file) return json({ error: "That file is gone." }, 404);

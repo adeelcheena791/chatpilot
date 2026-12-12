@@ -1,6 +1,7 @@
 /** App state and the live connection to the server. Screens read these signals and redraw when they change. */
 import { batch, computed, signal } from "@preact/signals";
 import type { Chat, Me, Message, Push, Sync, User } from "../shared/types.ts";
+import { forget, forgetAll, keep, kept } from "./outbox.ts";
 
 export type LocalMessage = Message & { pending?: boolean; failed?: string; blob?: Blob };
 interface Thread { list: LocalMessage[]; more: boolean; loading: boolean }
@@ -16,6 +17,8 @@ export const online = signal(false);
 export const loggedIn = signal<boolean | null>(null);
 export const momentsVersion = signal(0);
 export const newMoments = signal(false);
+/** Called with the id of a moment that was liked, commented on or deleted. */
+export const momentListeners = new Set<(id: string) => void>();
 export const toast = signal<{ text: string; bad: boolean; id: number } | null>(null);
 export const path = signal(location.pathname);
 
@@ -48,9 +51,9 @@ export async function http<T = any>(url: string, body?: unknown): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`/api/${url}`, body === undefined ? {} : { method: "POST", body: body instanceof Blob ? body : JSON.stringify(body) });
-  } catch { throw new Error("You seem to be offline. Check your connection and try again."); }
+  } catch { throw new Offline("You seem to be offline. Check your connection and try again."); }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error ?? "Something went wrong. Try again.");
+  if (!response.ok) throw new Refused(data.error ?? "Something went wrong. Try again.", response.status);
   return data;
 }
 export const mediaUrl = (id: string) => `/api/media/${id}`;
@@ -62,7 +65,11 @@ const waiting = new Map<number, Reply>();
 const callListeners = new Set<(push: Extract<Push, { ev: "call" }>) => void>();
 export const onCall = (listener: (push: Extract<Push, { ev: "call" }>) => void) => { callListeners.add(listener); };
 
-class Offline extends Error {}
+export class Offline extends Error {}
+class Refused extends Error {
+  status: number;
+  constructor(text: string, status: number) { super(text); this.status = status; }
+}
 export function ask<T = void>(op: string, data: unknown = {}): Promise<T> {
   return new Promise((resolve, reject) => {
     if (socket?.readyState !== WebSocket.OPEN) return reject(new Offline("You are offline. This will work when the connection is back."));
@@ -89,7 +96,7 @@ export function connect() {
     if (!("n" in data)) return receive(data);
     const reply = waiting.get(data.n);
     waiting.delete(data.n);
-    if (data.ok) reply?.resolve(data.data); else reply?.reject(new Error(data.error));
+    if (data.ok) reply?.resolve(data.data); else reply?.reject(new Refused(data.error, data.status));
   };
   ws.onclose = event => {
     if (socket !== ws) return;
@@ -133,11 +140,11 @@ async function sync() {
     chats.value = data.chats;
     // Saved copies may have missed something while offline. Keep only what is still waiting to be sent.
     threads.value = Object.fromEntries(Object.entries(threads.value)
-      .map(([id, t]) => [id, { list: id === openChatId.value ? t.list : t.list.filter(m => m.pending), more: true, loading: false }]));
+      .map(([id, t]) => [id, { list: id === openChatId.value ? t.list : t.list.filter(m => m.pending || m.failed), more: true, loading: false }]));
     online.value = true;
   });
   if (openChatId.value) loadMessages(openChatId.value, true).catch(() => {});
-  flush();
+  restore(data.me.id).then(flush);
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (tz && tz !== data.me.tz) ask<Me>("profile", { tz }).then(updated => { me.value = updated; }, () => {});
 }
@@ -153,6 +160,8 @@ export async function begin() {
 export function signedOut() {
   socket = null;
   outbox.length = 0;
+  restored = false;
+  forgetAll();
   batch(() => {
     loggedIn.value = false;
     online.value = false;
@@ -233,7 +242,12 @@ function receive(push: Push) {
         incoming.value = push.incoming;
         outgoing.value = push.outgoing;
         break;
+      case "me": me.value = push.me; break;
+      case "erased":
+        if (threads.value[push.chatId]) setThread(push.chatId, t => ({ list: t.list.map(m => m.from === push.userId && m.kind !== "system" ? { ...m, text: "", media: null, meta: null, deleted: true } : m) }));
+        break;
       case "moments":
+        if (push.momentId) { momentListeners.forEach(listener => listener(push.momentId!)); break; }
         momentsVersion.value++;
         if (path.value !== "/moments") newMoments.value = true;
         break;
@@ -288,7 +302,17 @@ export function markRead(chat: Chat) {
 
 /** Messages wait here until the server confirms them, so a weak connection never loses one. */
 const outbox: LocalMessage[] = [];
-let sending = false;
+let sending = false, restored = false;
+async function restore(user: string) {
+  if (restored) return;
+  restored = true;
+  for (const message of await kept(user)) {
+    if (outbox.some(m => m.id === message.id) || !chats.value.some(c => c.id === message.chatId)) continue;
+    setThread(message.chatId, t => ({ list: merge([message], t.list) }));
+    if (!message.failed) outbox.push(message);
+  }
+  outbox.sort((a, b) => a.at - b.at);
+}
 export function send(chatId: string, part: Partial<LocalMessage>) {
   const message: LocalMessage = {
     id: crypto.randomUUID(), chatId, seq: Number.MAX_SAFE_INTEGER, from: me.value!.id, kind: "text", text: "", media: null, replyTo: null,
@@ -296,15 +320,18 @@ export function send(chatId: string, part: Partial<LocalMessage>) {
   };
   setThread(chatId, t => ({ list: merge(t.list, [message]) }));
   outbox.push(message);
+  keep(message);
   flush();
 }
 export function resend(message: LocalMessage) { discard(message); send(message.chatId, { ...message, failed: undefined, at: Date.now() }); }
 export function discard(message: LocalMessage) {
+  forget(message.id);
   setThread(message.chatId, t => ({ list: t.list.filter(m => m.id !== message.id) }));
 }
 async function flush() {
   if (sending) return;
   sending = true;
+  let waits = 0;
   while (outbox.length && online.value) {
     const message = outbox[0];
     try {
@@ -312,10 +339,21 @@ async function flush() {
       const { id, chatId, kind, text, media, replyTo, meta } = message;
       const saved = await ask<Message>("send", { id, chatId, kind, text, media, replyTo, meta });
       setThread(chatId, t => ({ list: merge(t.list, [saved]) }));
+      forget(id);
+      waits = 0;
     } catch (error) {
-      if (error instanceof Offline || !online.value) break; // try again after reconnecting
+      if (!loggedIn.value) break;
+      if (error instanceof Offline || !online.value) {
+        // Try again after reconnecting. The connection may also look fine for a moment when it is not.
+        check();
+        setTimeout(flush, 4000);
+        break;
+      }
+      if (error instanceof Refused && error.status === 429 && waits++ < 12) { await new Promise(done => setTimeout(done, 2500)); continue; }
+      waits = 0;
       const failed = { ...message, pending: false, failed: (error as Error).message };
       setThread(message.chatId, t => ({ list: merge(t.list, [failed]) }));
+      keep(failed);
     }
     outbox.shift();
   }

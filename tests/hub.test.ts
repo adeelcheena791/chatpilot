@@ -2,11 +2,15 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { WebSocket } from "ws";
 import { parseSuggestions } from "../src/server/ai.ts";
+import { network } from "../src/server/hub.ts";
 import { start } from "../src/server/node.ts";
 import type { Push, Sync } from "../src/shared/types.ts";
 
 let app: Awaited<ReturnType<typeof start>>, base: string;
-before(async () => { app = await start(0, ":memory:", { AI_OFF: "1" }); base = `http://localhost:${app.port}`; });
+const open = async () => { app = await start(0, ":memory:", { AI_OFF: "1" }); base = `http://localhost:${app.port}`; };
+/** A new server with unused limits, because the tests sign in faster than real visitors may. */
+const restart = () => { app.stop(); return open(); };
+before(open);
 after(() => app.stop());
 
 const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
@@ -225,4 +229,88 @@ test("model output is checked before it is used", () => {
   assert.deepEqual(parseSuggestions('Sure:\n["a","b","c","d"]'), ["a", "b", "c"]);
   assert.throws(() => parseSuggestions("I cannot help"));
   assert.throws(() => parseSuggestions('["only one"]'));
+});
+
+test("people who join a group later never receive older messages", async () => {
+  const a = await Person.join("nm_a"), b = await Person.join("nm_b"), c = await Person.join("nm_c");
+  await friends(a, b);
+  await friends(a, c);
+  const { id: chatId } = await a.ask("group", { name: "Trip", members: [b.id] });
+  const { id: media } = await (await post("upload?scope=chat", PNG, b.cookie)).json() as { id: string };
+  const old = await b.ask("send", say(chatId, "old secret", { kind: "photo", media }));
+  await a.ask("group_add", { chatId, members: [c.id] });
+  await a.ask("react", { messageId: old.id, emoji: "👍" });
+  await b.event(e => e.ev === "message_update");
+  await c.ask("sync");
+  assert.ok(!c.events.some(e => e.ev === "message_update"));
+  assert.equal((await fetch(`${base}/api/media/${media}`, { headers: { Cookie: c.cookie } })).status, 404);
+  assert.equal((await fetch(`${base}/api/media/${media}`, { headers: { Cookie: a.cookie } })).status, 200);
+});
+
+test("a blocked person cannot reach the other person in any way", async () => {
+  const a = await Person.join("bb_a"), b = await Person.join("bb_b"), chat = await friends(a, b), callId = crypto.randomUUID();
+  const mine = await b.ask("send", say(chat, "hello")), theirs = await a.ask("send", say(chat, "hi"));
+  await b.ask("call_start", { chatId: chat, callId, video: false });
+  await a.ask("block", { userId: b.id });
+  await b.event(e => e.type === "end");
+  a.events.length = b.events.length = 0;
+  await b.refused("edit", { messageId: mine.id, text: "new abuse" }, /only message friends/);
+  await b.refused("react", { messageId: theirs.id, emoji: "👍" }, /only message friends/);
+  await b.refused("typing", { chatId: chat }, /only message friends/);
+  await b.refused("call", { callId, type: "signal", data: {} }, /ended/);
+  await a.ask("read", { chatId: chat, seq: 99 });
+  await b.ask("sync");
+  assert.deepEqual([a.events.filter(e => e.ev !== "read"), b.events], [[], []]);
+});
+
+test("changing the password stops other devices, even ones that ignore the goodbye", async () => {
+  await restart();
+  const a = await Person.join("pw_a"), other = new Person("pw_a");
+  other.cookie = (await post("login", { username: "pw_a", password: "long enough" })).headers.get("set-cookie")!.split(";")[0];
+  const { session } = (await app.hub.session(other.cookie.split("=")[1]))!;
+  await a.ask("password", { current: "long enough", password: "even longer" });
+  assert.match((await app.hub.receive(a.id, session, JSON.stringify({ n: 1, op: "sync" })))!, /logged out/);
+  assert.equal((await post("login", { username: "pw_a", password: "long enough" })).status, 401);
+});
+
+test("limits: guests, floods and IPv6 neighbours", async () => {
+  await restart();
+  assert.equal(network("2001:db8:1:2::9"), network("2001:db8:1:2:aaaa::1"));
+  assert.notEqual(network("2001:db8:1:2::9"), network("2001:db8:1:3::9"));
+  assert.equal(network("203.0.113.7"), "203.0.113.7");
+  const attempts = await Promise.all(Array.from({ length: 60 }, (_, i) => post("login", { username: `nobody_${i % 20}`, password: "wrong password" })));
+  assert.ok(attempts.some(r => r.status === 429), "password checks are limited");
+  await restart();
+  const a = await Person.join("fl_a");
+  const closed = new Promise<number>(done => a.ws.on("close", done));
+  for (let i = 0; i < 700; i++) a.ws.send("not json");
+  assert.equal(await closed, 1008);
+  assert.equal((await fetch(`${base}/api/ice`, { headers: { Cookie: a.cookie } })).status, 403);
+});
+
+test("two friends who call each other at the same moment share one call", async () => {
+  await restart();
+  const a = await Person.join("gl_a"), b = await Person.join("gl_b"), chat = await friends(a, b), first = crypto.randomUUID();
+  await a.ask("call_start", { chatId: chat, callId: first, video: false });
+  assert.deepEqual(await b.ask("call_start", { chatId: chat, callId: crypto.randomUUID(), video: false }), { reachable: true, answer: first });
+  await b.ask("call", { callId: first, type: "accept" });
+  await a.event(e => e.ev === "call" && e.type === "accept");
+});
+
+test("search finds names in any alphabet and treats symbols as text", async () => {
+  const a = await Person.join("se_a");
+  assert.equal((await a.ask("search", { query: "SE_A" })).length, 0); // never yourself
+  await Person.join("se_b");
+  assert.equal((await a.ask("search", { query: "SE_B" })).length, 1);
+  assert.equal((await a.ask("search", { query: "%" })).length, 0);
+  assert.deepEqual(await a.ask("search", { query: "\u4e2d".repeat(40) }), []);
+});
+
+test("ringing stops when the caller's connection is lost", async () => {
+  const a = await Person.join("lo_a"), b = await Person.join("lo_b"), chat = await friends(a, b);
+  await a.ask("call_start", { chatId: chat, callId: crypto.randomUUID(), video: false });
+  a.ws.terminate();
+  await new Promise(done => setTimeout(done, 8500));
+  assert.ok(b.events.some(e => e.ev === "call" && e.type === "end"));
+  assert.ok(b.events.some(e => e.ev === "message" && e.message.meta?.result === "missed"));
 });

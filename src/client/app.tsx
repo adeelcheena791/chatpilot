@@ -10,11 +10,16 @@ import { ChatList, Invite, People } from "./people.tsx";
 import { begin, chats, connect, go, http, incoming, loggedIn, me, newMoments, online, openChatId, path, toast, unreadTotal } from "./store.ts";
 import { Avatar, Clock, Field, Icon, IconButton, Link, LocalTime, Question, Sky, type IconName } from "./ui.tsx";
 
+/** The username in a shared link such as /u/Adeel or /u/adeel/. */
+const invited = () => path.value.match(/^\/u\/(\w+)\/?$/)?.[1].toLowerCase();
+let entry = "/"; // where a visitor arrived, so that "About" can lead back to it
+
 // ---------- Before logging in ----------
 const CITIES = ["Asia/Karachi", "Asia/Shanghai", "Europe/London", "America/New_York"];
 function Welcome() {
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC", hour = hourIn(tz);
-  const invite = path.value.match(/^\/u\/(\w+)$/)?.[1];
+  const invite = invited();
+  entry = path.value;
   const mode = useSignal<"register" | "login">(localStorage.getItem("known") ? "login" : "register"), busy = useSignal(false), error = useSignal("");
   const form = useSignal({ name: "", username: "", password: "" });
   const set = (key: keyof typeof form.value) => (e: Event) => { form.value = { ...form.value, [key]: (e.currentTarget as HTMLInputElement).value }; };
@@ -57,7 +62,7 @@ function Welcome() {
 
 // ---------- After logging in ----------
 function Shell() {
-  const at = path.value, chat = chats.value.find(c => c.id === openChatId.value), invite = at.match(/^\/u\/(\w+)$/)?.[1];
+  const at = path.value, chat = chats.value.find(c => c.id === openChatId.value), invite = invited();
   useEffect(() => { if (at === "/") go("/chats", true); }, [at]);
   useEffect(() => { document.title = unreadTotal.value ? `(${unreadTotal.value}) ChatPilot` : "ChatPilot"; }, [unreadTotal.value]);
   if (!me.value) return <div class="loading"><Sky tz={Intl.DateTimeFormat().resolvedOptions().timeZone}><span class="brand">ChatPilot</span></Sky><p>Opening your chats…</p></div>;
@@ -92,7 +97,10 @@ function Stream({ stream, muted = false, label, class: extra }: { stream: MediaS
   return <video ref={ref} class={extra} autoPlay playsInline muted={muted} aria-label={label} />;
 }
 function CallScreen() {
-  const current = call.value, seconds = useSignal(0);
+  const current = call.value, seconds = useSignal(0), ref = useRef<HTMLDialogElement>(null);
+  // A real dialog appears above everything else, so a call can be answered while a photo or a card is open.
+  const show = () => { if (call.value && ref.current && !ref.current.open) { ref.current.showModal(); ref.current.focus(); } };
+  useEffect(show, [!!current]);
   useEffect(() => {
     if (!current?.since) { seconds.value = 0; return; }
     const tick = setInterval(() => { seconds.value = (Date.now() - current.since) / 1000; }, 500);
@@ -102,7 +110,7 @@ function CallScreen() {
   const { peer, phase, video } = current, live = phase === "active", showPeer = live && current.peerCamera;
   const state = current.note || (phase === "ringing" ? (video ? "Incoming video call" : "Incoming voice call") : phase === "calling" ? "Calling…" : phase === "connecting" ? "Connecting…" : live ? length(seconds.value) : "Call ended");
   return (
-    <div class={`call ${showPeer ? "with-video" : ""}`} role="dialog" aria-modal="true" aria-label={`Call with ${peer.name}`}>
+    <dialog ref={ref} tabIndex={-1} class={`call ${showPeer ? "with-video" : ""}`} aria-label={`Call with ${peer.name}`} onCancel={e => e.preventDefault()} onClose={show}>
       <Sky tz={peer.tz}>
         <Stream stream={remoteStream.value} label={`${peer.name}'s video`} class="remote" />
         {current.camera && localStream.value && <Stream stream={localStream.value} muted label="Your video" class={`local ${current.sharing ? "" : "mirror"}`} />}
@@ -110,7 +118,7 @@ function CallScreen() {
         <div class="call-buttons">
           {phase === "ringing" ? <>
             <button type="button" class="hang" onClick={() => hangUp()}><Icon name="close" size={28} /><span>Decline</span></button>
-            <button type="button" class="answer" autoFocus onClick={answer}><Icon name={video ? "video" : "phone"} size={28} /><span>Answer</span></button>
+            <button type="button" class="answer" onClick={answer}><Icon name={video ? "video" : "phone"} size={28} /><span>Answer</span></button>
           </> : phase !== "ended" && <>
             <button type="button" aria-pressed={current.muted} onClick={toggleMute}><Icon name={current.muted ? "micoff" : "mic"} size={26} /><span>{current.muted ? "Unmute" : "Mute"}</span></button>
             {live && <button type="button" aria-pressed={current.camera && !current.sharing} onClick={toggleCamera}><Icon name={current.camera && !current.sharing ? "video" : "videooff"} size={26} /><span>{current.camera && !current.sharing ? "Stop video" : "Start video"}</span></button>}
@@ -119,17 +127,23 @@ function CallScreen() {
           </>}
         </div>
       </Sky>
-    </div>
+    </dialog>
   );
+}
+
+function Toast() {
+  const ref = useRef<HTMLDivElement>(null), now = toast.value;
+  useEffect(() => { ref.current?.showPopover?.(); }, [now?.id]); // above any open dialog
+  return now && <div ref={ref} key={now.id} popover="manual" class={`toast ${now.bad ? "bad" : ""}`} role="status">{now.text}</div>;
 }
 
 function App() {
   const about = path.value === "/about" && !loggedIn.value;
   return <>
-    {about ? <div class="solo"><IconButton icon="back" label="Back" onClick={() => go("/")} /><About /></div> : loggedIn.value === null ? null : loggedIn.value ? <Shell /> : <Welcome />}
+    {about ? <div class="solo"><IconButton icon="back" label="Back" onClick={() => go(entry)} /><About /></div> : loggedIn.value === null ? null : loggedIn.value ? <Shell /> : <Welcome />}
     <CallScreen />
     <Question />
-    {toast.value && <div key={toast.value.id} class={`toast ${toast.value.bad ? "bad" : ""}`} role="status">{toast.value.text}</div>}
+    <Toast />
   </>;
 }
 begin();

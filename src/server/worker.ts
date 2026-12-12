@@ -31,7 +31,7 @@ export class ChatServer extends DurableObject<Env> {
         const seen = ctx.getWebSocketAutoResponseTimestamp(ws);
         return !seen || Date.now() - seen.getTime() < QUIET;
       }).length,
-      close: tag => { for (const ws of open(tag)) ws.close(4001, "logged out"); },
+      close: (tag, code = 4001) => { for (const ws of open(tag)) ws.close(code, code === 4001 ? "logged out" : "too many messages"); },
     }, env, work => ctx.waitUntil(work));
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     ctx.blockConcurrencyWhile(async () => {

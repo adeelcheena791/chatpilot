@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS moments (
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', photos TEXT NOT NULL DEFAULT '[]',
   created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS moments_user ON moments(user_id, created);
+CREATE INDEX IF NOT EXISTS moments_created ON moments(created);
 CREATE TABLE IF NOT EXISTS likes (
   moment_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (moment_id, user_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS comments (
@@ -52,5 +53,16 @@ CREATE INDEX IF NOT EXISTS comments_moment ON comments(moment_id, created);
 CREATE TABLE IF NOT EXISTS calls (
   id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, caller TEXT NOT NULL, callee TEXT NOT NULL, video INTEGER NOT NULL,
   state TEXT NOT NULL, created INTEGER NOT NULL, answered INTEGER);
+CREATE INDEX IF NOT EXISTS messages_media ON messages(media) WHERE media IS NOT NULL;
+CREATE INDEX IF NOT EXISTS media_ref ON media(ref);
+CREATE INDEX IF NOT EXISTS likes_user ON likes(user_id);
+CREATE INDEX IF NOT EXISTS comments_user ON comments(user_id);
+CREATE INDEX IF NOT EXISTS reactions_user ON reactions(user_id);
+CREATE INDEX IF NOT EXISTS blocks_blocked ON blocks(blocked_id);
+CREATE INDEX IF NOT EXISTS calls_chat ON calls(chat_id);
+CREATE INDEX IF NOT EXISTS calls_caller ON calls(caller);
+CREATE INDEX IF NOT EXISTS calls_callee ON calls(callee);
+CREATE TABLE IF NOT EXISTS left_groups (user_id TEXT NOT NULL, chat_id TEXT NOT NULL, PRIMARY KEY (user_id, chat_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS daily (name TEXT PRIMARY KEY, day INTEGER NOT NULL, used INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS stats (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
 `;

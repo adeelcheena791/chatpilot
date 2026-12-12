@@ -29,7 +29,7 @@ function ChatRow({ chat }: { chat: Chat }) {
       <Avatar user={other} name={chat.name} size={50} />
       <span class="chat-text">
         <span><strong>{chatName(chat)}</strong>{last && <time>{shortTime(last.at)}</time>}</span>
-        <span><span class="last">{writing ? "Typing…" : last ? (last.kind === "system" ? author.replace(": ", " ") : author) + preview(last) : "Say hello"}</span>{count > 0 && <b class="count" aria-label={`${count} unread`}>{count > 99 ? "99+" : count}</b>}</span>
+        <span><span class="last"><bdi>{writing ? "Typing…" : last ? (last.kind === "system" ? author.replace(": ", " ") : author) + preview(last) : "Say hello"}</bdi></span>{count > 0 && <b class="count" aria-label={`${count} unread`}>{count > 99 ? "99+" : count}</b>}</span>
       </span>
     </Link>
   );
@@ -48,12 +48,12 @@ function NewGroup({ onClose }: { onClose(): void }) {
   );
 }
 
-export function PeoplePicker({ people, action, onDone }: { people: User[]; action: string; onDone(ids: string[]): void }) {
-  const picked = useSignal<string[]>([]);
+export function PeoplePicker({ people, action, onDone }: { people: User[]; action: string; onDone(ids: string[]): Promise<unknown> }) {
+  const picked = useSignal<string[]>([]), busy = useSignal(false);
   return <>
     <ul class="people pick">{people.map(user => <li key={user.id}><label><Avatar user={user} size={40} /><span><strong>{user.name}</strong><small>@{user.username}</small></span>
       <input type="checkbox" checked={picked.value.includes(user.id)} onChange={e => { picked.value = e.currentTarget.checked ? [...picked.value, user.id] : picked.value.filter(p => p !== user.id); }} /></label></li>)}</ul>
-    <div class="buttons"><button type="button" class="primary" disabled={!picked.value.length} onClick={() => onDone(picked.value)}>{action}</button></div>
+    <div class="buttons"><button type="button" class="primary" disabled={busy.value || !picked.value.length} onClick={() => { busy.value = true; onDone(picked.value).finally(() => { busy.value = false; }); }}>{action}</button></div>
   </>;
 }
 
@@ -120,8 +120,8 @@ export function PersonCard({ user: start, onClose }: { user: User; onClose(): vo
     <Modal title={user.name} onClose={onClose} class="card">
       <Sky tz={friend && !user.bot ? user.tz : me.value!.tz}><Avatar user={user} size={96} /></Sky>
       <p class="handle">@{user.username}{friend && !user.bot && <>, <LocalTime tz={user.tz} /></>}</p>
-      {user.status && <p class="card-status">{user.status}</p>}
-      {user.bio && <p>{user.bio}</p>}
+      {user.status && <p class="card-status" dir="auto">{user.status}</p>}
+      {user.bio && <p class="bio" dir="auto">{user.bio}</p>}
       {!self && <div class="buttons">
         {!user.bot && (blocked ? <button type="button" class="plain" onClick={() => ask<typeof me.value>("unblock", { userId: user.id }).then(v => { me.value = v; }, problem)}>Unblock</button> : <button type="button" class="plain bad" onClick={block}>Block</button>)}
         {friend && !user.bot && <button type="button" class="plain" onClick={() => { onClose(); confirmThen(`Remove ${user.name} from your friends?`, "Remove friend", () => { ask("unfriend", { userId: user.id }).catch(problem); }); }}>Remove friend</button>}

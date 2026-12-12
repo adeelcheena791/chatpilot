@@ -6,6 +6,7 @@ export interface AiEnv {
   GEMINI_API_KEY?: string;
   AI_OFF?: string;
 }
+const LARGE_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast", SMALL_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast";
 interface Turn { role: "system" | "user" | "assistant"; content: string }
 
 const PRESETS: Record<Tone, string[]> = {
@@ -46,14 +47,18 @@ async function ask<T>(env: AiEnv, messages: Turn[], parse: (text: string) => T, 
     attempts.push(() => compatible("https://generativelanguage.googleapis.com/v1beta/openai", env.GEMINI_API_KEY!,
       "gemini-flash-latest", messages, control.signal));
   }
-  if (env.AI) {
-    attempts.push(async () => {
-      const reply: any = await env.AI!.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", { messages, max_tokens: 400 });
-      return typeof reply?.response === "string" ? reply.response : JSON.stringify(reply?.response ?? "");
-    });
+  const cloudflare = async (model: string) => {
+    const reply: any = await env.AI!.run(model, { messages, max_tokens: 400 });
+    const content = reply?.response ?? reply?.choices?.[0]?.message?.content ?? "";
+    return typeof content === "string" ? content : JSON.stringify(content);
+  };
+  if (env.AI) attempts.push(() => cloudflare(LARGE_MODEL));
+  if (env.AI) attempts.push(() => cloudflare(SMALL_MODEL));
+  else {
+    // Only when the app runs outside Cloudflare: a public gateway that needs no key.
+    attempts.push(() => compatible(kilo, "", "nvidia/nemotron-3.5-lightning:free", messages, control.signal));
+    attempts.push(() => compatible(kilo, "", "kilo-auto/free", messages, control.signal));
   }
-  attempts.push(() => compatible(kilo, "", "nvidia/nemotron-3.5-lightning:free", messages, control.signal));
-  attempts.push(() => compatible(kilo, "", "kilo-auto/free", messages, control.signal));
 
   return new Promise<T>((resolve, reject) => {
     let started = 0, failed = 0, stagger: ReturnType<typeof setTimeout>;

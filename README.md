@@ -70,7 +70,8 @@ Set one with `npx wrangler secret put NAME`.
 - Only friends can message or call each other, and blocking is immediate
 - Photos and voice messages can be opened only by people in that chat
 - Uploads are checked by content, and location data is removed from photos before they leave your device
-- Logins, messages, uploads and AI requests are rate limited
+- Logins, messages, uploads and AI requests have rate limits and daily limits
+- Reply suggestions send the last 12 messages, without names, to an AI model at Cloudflare. When you run the app elsewhere without your own key, they go to the public Kilo gateway instead
 
 Messages are stored on the server and are not end-to-end encrypted.
 
@@ -84,7 +85,7 @@ npm test
 ## Limits
 
 - Calls are between two people, and ring only while ChatPilot is open
-- The free plan stores up to 5 GB and handles 100,000 requests a day
+- The free plan handles 100,000 requests a day, and the app keeps up to 800 MB of photos and voice messages
 - There is no password reset yet, because the app does not ask for an email address
 
 ## Author

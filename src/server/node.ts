@@ -33,10 +33,13 @@ export async function start(port: number, database: string, env: Record<string, 
   const sockets: Sockets = {
     send: (tag, text) => tags.get(tag)?.forEach(ws => ws.send(text)),
     count: tag => tags.get(tag)?.size ?? 0,
-    close: tag => tags.get(tag)?.forEach(ws => ws.close(4001, "logged out")),
+    close: (tag, code = 4001) => tags.get(tag)?.forEach(ws => ws.close(code)),
   };
   const hub = new Hub(openDatabase(database), sockets, env, work => { work.catch(console.error); });
   const root = join(import.meta.dirname, "../../dist");
+  // The same security headers that Cloudflare reads from this file.
+  const rules = (await readFile(join(import.meta.dirname, "../../public/_headers"), "utf8")).split(/^\/(?!\*)/m)[0];
+  const security = Object.fromEntries([...rules.matchAll(/^\s+([\w-]+): (.+?)\r?$/gm)].map(m => [m[1], m[2]]));
   const toRequest = (req: IncomingMessage) => {
     const body = req.method === "POST" ? { method: "POST", body: Readable.toWeb(req), duplex: "half" } : {};
     return new Request(`http://${req.headers.host}${req.url}`, { headers: req.headers as Record<string, string>, ...body } as RequestInit);
@@ -50,7 +53,7 @@ export async function start(port: number, database: string, env: Record<string, 
       else {
         const asset = extname(path) ? path : "/index.html";
         try {
-          response = new Response(await readFile(join(root, normalize(asset))), { headers: { "Content-Type": TYPES[extname(asset)] ?? "application/octet-stream" } });
+          response = new Response(await readFile(join(root, normalize(asset))), { headers: { ...security, "Content-Type": TYPES[extname(asset)] ?? "application/octet-stream" } });
         } catch { response = new Response("Not found", { status: 404 }); }
       }
       res.writeHead(response.status, Object.fromEntries(response.headers));
@@ -59,7 +62,7 @@ export async function start(port: number, database: string, env: Record<string, 
   });
 
   const upgrader = new WebSocketServer({ noServer: true, maxPayload: 100_000 });
-  server.on("upgrade", async (req, socket, head) => {
+  server.on("upgrade", async (req, socket, head) => { try {
     const request = toRequest(req);
     if (new URL(request.url).pathname !== "/api/socket" || !sameOrigin(request)) return socket.destroy();
     const session = await hub.session(cookieToken(request));
@@ -83,7 +86,7 @@ export async function start(port: number, database: string, env: Record<string, 
         hub.disconnected(session.user);
       });
     });
-  });
+  } catch { socket.destroy(); } });
   const cleaner = setInterval(() => hub.clean(), 6 * 3_600_000);
   await new Promise<void>(done => server.listen(port, done));
   return { hub, port: (server.address() as { port: number }).port, stop: () => {
