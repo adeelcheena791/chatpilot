@@ -10,9 +10,11 @@ const SKY: [number, Rgb, Rgb][] = ([
   [20, "#1c2359", "#7a4f8c"], [21.5, "#0e1840", "#2a3470"], [24, "#0b1437", "#1f2c60"],
 ] as [number, string, string][]).map(([h, a, b]) => [h, rgb(a), rgb(b)]);
 
+const clocks = new Map<string, Intl.DateTimeFormat>();
 export function hourIn(tz: string, at = new Date()): number {
   try {
-    const parts = new Intl.DateTimeFormat("en", { timeZone: tz, hour: "numeric", minute: "numeric", hourCycle: "h23" }).formatToParts(at);
+    if (!clocks.has(tz)) clocks.set(tz, new Intl.DateTimeFormat("en", { timeZone: tz, hour: "numeric", minute: "numeric", hourCycle: "h23" }));
+    const parts = clocks.get(tz)!.formatToParts(at);
     const read = (type: string) => Number(parts.find(p => p.type === type)?.value ?? 0);
     return read("hour") + read("minute") / 60;
   } catch { return at.getHours() + at.getMinutes() / 60; }
@@ -24,6 +26,19 @@ export function sky(hour: number) {
   const travelled = day ? (hour - 6) / 12.75 : ((hour - 18.75 + 24) % 24) / 11.25;
   return { top: mix(a0, a1), low: mix(b0, b1), day, stars: hour < 5.5 || hour > 19.75, across: travelled, height: Math.sin(Math.PI * travelled) };
 }
+/** The time in the next day when it is between 8 in the morning and 10 at night for both. The current stretch wins, otherwise the longest one. */
+export function bothAwake(a: string, b: string, now: number): { start: number; end: number } {
+  const step = 1_800_000, first = Math.floor(now / step) * step, found: { start: number; end: number }[] = [];
+  for (let i = 0; i < 48; i++) {
+    const time = first + i * step, last = found.at(-1);
+    if (![a, b].every(tz => { const hour = hourIn(tz, new Date(time)); return hour >= 8 && hour < 22; })) continue;
+    if (last?.end === time) last.end += step; else found.push({ start: time, end: time + step });
+  }
+  if (found[0]?.start === first) return found[0];
+  return found.reduce((best, next) => next.end - next.start > best.end - best.start ? next : best, found[0]);
+}
+/** The colour of the ring around a friend's photo. Night is light enough to see on a dark page. */
+export function ringColour(tz: string) { const now = sky(hourIn(tz)); return now.stars ? "#7f8ddb" : now.low; }
 export const clock = (tz: string) => {
   try { return new Intl.DateTimeFormat(undefined, { timeZone: tz, hour: "numeric", minute: "2-digit" }).format(new Date()); } catch { return ""; }
 };

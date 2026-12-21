@@ -32,6 +32,10 @@ export class ChatServer extends DurableObject<Env> {
         return !seen || Date.now() - seen.getTime() < QUIET;
       }).length,
       close: (tag, code = 4001) => { for (const ws of open(tag)) ws.close(code, code === 4001 ? "logged out" : "too many messages"); },
+      wakeAt: at => ctx.waitUntil((async () => {
+        const next = await ctx.storage.getAlarm();
+        if (next === null || at < next) await ctx.storage.setAlarm(at);
+      })()),
     }, env, work => ctx.waitUntil(work));
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     ctx.blockConcurrencyWhile(async () => {
@@ -69,8 +73,11 @@ export class ChatServer extends DurableObject<Env> {
   async webSocketError(ws: WebSocket) { await this.webSocketClose(ws); }
 
   async alarm() {
-    this.hub.clean();
-    await this.ctx.storage.setAlarm(Date.now() + CLEAN_EVERY);
+    // Cleaning runs every few hours. The same alarm also wakes the server for messages that wait for a sunrise.
+    const now = Date.now(), cleaned = await this.ctx.storage.get<number>("cleaned") ?? 0, clean = now - cleaned >= CLEAN_EVERY - 60_000;
+    if (clean) { this.hub.clean(); await this.ctx.storage.put("cleaned", now); }
+    const due = this.hub.deliver(), next = (clean ? now : cleaned) + CLEAN_EVERY;
+    await this.ctx.storage.setAlarm(Math.max(now + 1000, due ? Math.min(due, next) : next));
   }
 }
 

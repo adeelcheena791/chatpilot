@@ -1,9 +1,10 @@
 /** App state and the live connection to the server. Screens read these signals and redraw when they change. */
 import { batch, computed, signal } from "@preact/signals";
-import type { Chat, Me, Message, Push, Sync, User } from "../shared/types.ts";
+import type { Chat, Find, Later, Me, Message, Push, Sync, User } from "../shared/types.ts";
+import { info } from "../shared/games/types.ts";
 import { forget, forgetAll, keep, kept } from "./outbox.ts";
 
-export type LocalMessage = Message & { pending?: boolean; failed?: string; blob?: Blob };
+export type LocalMessage = Message & { pending?: boolean; failed?: string; blob?: Blob; seal?: { at?: number; hint?: string; lat?: number; lon?: number } };
 interface Thread { list: LocalMessage[]; more: boolean; loading: boolean }
 
 export const me = signal<Me | null>(null);
@@ -14,6 +15,17 @@ export const chats = signal<Chat[]>([]);
 export const threads = signal<Record<string, Thread>>({});
 export const typing = signal<Record<string, { user: string; until: number }[]>>({});
 export const online = signal(false);
+/** The newest full answer of the server, after each time this device connects. */
+export const synced = signal<Sync | null>(null);
+export const find = signal<Find | null>(null);
+export const later = signal<Later[]>([]);
+/** Friends who are looking for this person with SkyBeam right now. */
+export const beams = signal<Record<string, number>>({});
+/** A random name for this device, so a login from a new one can be noticed. */
+export const device = localStorage.getItem("device") ?? crypto.randomUUID();
+localStorage.setItem("device", device);
+/** True when the app was opened without a connection. */
+export const unreachable = signal(false);
 export const loggedIn = signal<boolean | null>(null);
 export const momentsVersion = signal(0);
 export const newMoments = signal(false);
@@ -50,7 +62,7 @@ export const unreadTotal = computed(() => chats.value.reduce((sum, chat) => sum 
 export async function http<T = any>(url: string, body?: unknown): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`/api/${url}`, body === undefined ? {} : { method: "POST", body: body instanceof Blob ? body : JSON.stringify(body) });
+    response = await fetch(`/api/${url}`, body === undefined ? { signal: AbortSignal.timeout(10_000) } : { method: "POST", body: body instanceof Blob ? body : JSON.stringify(body) });
   } catch { throw new Offline("You seem to be offline. Check your connection and try again."); }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Refused(data.error ?? "Something went wrong. Try again.", response.status);
@@ -64,6 +76,9 @@ let socket: WebSocket | null = null, counter = 0, retry = 0, retryTimer = 0, pon
 const waiting = new Map<number, Reply>();
 const callListeners = new Set<(push: Extract<Push, { ev: "call" }>) => void>();
 export const onCall = (listener: (push: Extract<Push, { ev: "call" }>) => void) => { callListeners.add(listener); };
+
+const listeners = new Set<(push: Push) => void>();
+export const onPush = (listener: (push: Push) => void) => { listeners.add(listener); };
 
 export class Offline extends Error {}
 class Refused extends Error {
@@ -79,10 +94,19 @@ export function ask<T = void>(op: string, data: unknown = {}): Promise<T> {
   });
 }
 
+/** Give up on a connection that no longer answers. Its close handler plans the next try. */
+function abandon(ws: WebSocket) {
+  ws.onclose?.(new CloseEvent("close"));
+  ws.onclose = ws.onopen = ws.onmessage = null;
+  ws.close();
+  if (socket === ws) socket = null;
+}
 export function connect() {
   clearTimeout(retryTimer);
   if (socket && socket.readyState <= WebSocket.OPEN) return;
   const ws = socket = new WebSocket(`${location.origin.replace(/^http/, "ws")}/api/socket`);
+  // A weak network can leave a new connection hanging without any error.
+  const patience = window.setTimeout(() => { if (!online.value) abandon(ws); }, 10_000);
   ws.onopen = async () => {
     try {
       await sync();
@@ -99,6 +123,7 @@ export function connect() {
     if (data.ok) reply?.resolve(data.data); else reply?.reject(new Refused(data.error, data.status));
   };
   ws.onclose = event => {
+    clearTimeout(patience);
     if (socket !== ws) return;
     online.value = false;
     clearTimeout(pongTimer);
@@ -115,10 +140,7 @@ function check() {
   const ws = socket;
   // A phone that changed network keeps a dead connection open, so close it when no answer comes.
   pongTimer = window.setTimeout(() => {
-    ws.onclose?.(new CloseEvent("close"));
-    ws.onclose = null;
-    ws.close();
-    if (socket === ws) socket = null;
+    abandon(ws);
     connect();
   }, 8000);
 }
@@ -131,17 +153,20 @@ addEventListener("online", wake);
 document.addEventListener("visibilitychange", wake);
 
 async function sync() {
-  const data = await ask<Sync>("sync");
+  const data = await ask<Sync>("sync", { device, agent: navigator.userAgent });
   batch(() => {
     me.value = data.me;
     friends.value = data.friends;
     incoming.value = data.incoming;
     outgoing.value = data.outgoing;
     chats.value = data.chats;
+    find.value = data.find;
+    later.value = data.later;
     // Saved copies may have missed something while offline. Keep only what is still waiting to be sent.
     threads.value = Object.fromEntries(Object.entries(threads.value)
       .map(([id, t]) => [id, { list: id === openChatId.value ? t.list : t.list.filter(m => m.pending || m.failed), more: true, loading: false }]));
     online.value = true;
+    synced.value = data;
   });
   if (openChatId.value) loadMessages(openChatId.value, true).catch(() => {});
   restore(data.me.id).then(flush);
@@ -152,8 +177,10 @@ async function sync() {
 export async function begin() {
   try {
     loggedIn.value = (await http<{ loggedIn: boolean }>("session")).loggedIn;
+    unreachable.value = false;
     if (loggedIn.value) connect();
   } catch {
+    unreachable.value = true;
     setTimeout(begin, 3000);
   }
 }
@@ -168,6 +195,10 @@ export function signedOut() {
     me.value = null;
     chats.value = friends.value = incoming.value = outgoing.value = [] as any;
     threads.value = {};
+    find.value = null;
+    later.value = [];
+    beams.value = {};
+    synced.value = null;
   });
   go("/", true);
 }
@@ -203,15 +234,19 @@ function receive(push: Push) {
           members: chat.members.map(m => m.user.id === message.from ? { ...m, read: Math.max(m.read, message.seq) } : m),
         }));
         typing.value = { ...typing.value, [message.chatId]: (typing.value[message.chatId] ?? []).filter(t => t.user !== message.from) };
-        if (message.from !== me.value?.id && message.kind !== "system") announce(message);
+        // A message in another language is announced when its translation arrives.
+        if (message.from !== me.value?.id && message.kind !== "system" && !message.waiting?.includes(me.value!.lang)) announce(message);
         break;
       }
-      case "message_update":
+      case "message_update": {
+        const old = threads.value[push.message.chatId]?.list.find(m => m.id === push.message.id) ?? chats.value.find(c => c.id === push.message.chatId)?.last, lang = me.value!.lang;
+        if (push.message.from !== me.value!.id && old?.id === push.message.id && ((old.waiting?.includes(lang) && !push.message.waiting?.includes(lang)) || (old.meta?.seal && !old.meta.opened && push.message.meta?.opened))) announce(push.message);
         if (threads.value[push.message.chatId]?.list.some(m => m.id === push.message.id)) {
           setThread(push.message.chatId, t => ({ list: merge(t.list, [push.message]) }));
         }
         patchChat(push.message.chatId, chat => chat.last?.id === push.message.id ? { last: push.message } : {});
         break;
+      }
       case "typing": {
         // Pilot may need a while to think. People send a fresh signal every few seconds.
         const until = Date.now() + (push.userId === "pilot" ? 28_000 : 5000);
@@ -243,6 +278,13 @@ function receive(push: Push) {
         outgoing.value = push.outgoing;
         break;
       case "me": me.value = push.me; break;
+      case "later": later.value = push.later; break;
+      case "beam": {
+        const until = push.on ? Date.now() + 5000 : 0;
+        beams.value = { ...beams.value, [push.userId]: until };
+        if (push.on) setTimeout(() => { if (beams.value[push.userId] === until) beams.value = { ...beams.value, [push.userId]: 0 }; }, 5000);
+        break;
+      }
       case "erased":
         if (threads.value[push.chatId]) setThread(push.chatId, t => ({ list: t.list.map(m => m.from === push.userId && m.kind !== "system" ? { ...m, text: "", media: null, meta: null, deleted: true } : m) }));
         break;
@@ -253,20 +295,30 @@ function receive(push: Push) {
         break;
     }
   });
+  listeners.forEach(listener => listener(push));
   if (push.ev === "call") callListeners.forEach(listener => listener(push));
 }
 
 export function preview(message: Message): string {
   if (message.deleted) return "Message deleted";
-  if (message.kind === "photo") return message.text || "Photo";
+  if (message.kind === "photo") return readable(message) || "Photo";
+  if (message.meta?.seal && !message.meta.opened) return "Sealed message";
   if (message.kind === "voice") return "Voice message";
+  if (message.kind === "pulse") return "Heartbeat";
   if (message.kind === "call") return message.meta?.video ? "Video call" : "Voice call";
-  return message.text;
+  if (message.kind === "game") return `Let's play ${info(message.meta?.game ?? "")?.name ?? "a game"}`;
+  return readable(message);
 }
-export function notify(title: string, body: string, to: string) {
+/** The text in the language of this reader, when there is a translation. */
+export const readable = (message: Message) => (message.from !== me.value?.id && message.tr?.[me.value?.lang ?? ""]) || message.text;
+export async function notify(title: string, body: string, to: string) {
   if (!document.hidden || !("Notification" in window) || Notification.permission !== "granted") return;
+  const options = { body, icon: "/icon-192.png", tag: to };
   try {
-    const note = new Notification(title, { body, icon: "/icon-192.png", tag: to });
+    // Android shows notifications only through the service worker.
+    const worker = await navigator.serviceWorker?.getRegistration();
+    if (worker?.active) return await worker.showNotification(title, { ...options, data: { to } });
+    const note = new Notification(title, options);
     note.onclick = () => { window.focus(); go(to); note.close(); };
   } catch { /* some phones only allow notifications from installed apps */ }
 }
@@ -336,8 +388,8 @@ async function flush() {
     const message = outbox[0];
     try {
       if (message.blob && !message.media) message.media = (await http<{ id: string }>("upload?scope=chat", message.blob)).id;
-      const { id, chatId, kind, text, media, replyTo, meta } = message;
-      const saved = await ask<Message>("send", { id, chatId, kind, text, media, replyTo, meta });
+      const { id, chatId, kind, text, media, replyTo, meta, seal } = message;
+      const saved = await ask<Message>("send", { id, chatId, kind, text, media, replyTo, meta, seal });
       setThread(chatId, t => ({ list: merge(t.list, [saved]) }));
       forget(id);
       waits = 0;

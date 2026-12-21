@@ -1,8 +1,18 @@
 /** All chat rules live here. Nothing in this file knows whether it runs on Cloudflare or on Node. */
-import type { Chat, Me, Message, MessageKind, Moment, Push, Sync, Tone, User } from "../shared/types.ts";
-import { botReply, suggestReplies, type AiEnv } from "./ai.ts";
+import { language, needsTranslation } from "../shared/languages.ts";
+import { bearing, distance, nextSunrise, wind } from "../shared/sky.ts";
+import type { Address, Chat, Device, Later, Look, Me, Message, MessageKind, Moment, Place, Push, Seal, Spot, Sync, Tone, User, Weather } from "../shared/types.ts";
+import { zonePlace } from "../shared/zones.ts";
+import { botReply, polish, suggestReplies, type AiEnv } from "./ai.ts";
 import { checkPassword, hashPassword, hashToken, newToken } from "./auth.ts";
-import { SCHEMA, type Db } from "./db.ts";
+import { SCHEMA, upgrade, type Db } from "./db.ts";
+import { Finder } from "./find.ts";
+import { Arcade } from "./games.ts";
+import { Pusher } from "./push.ts";
+import { Quizmaster } from "./quiz.ts";
+import { roomTalk, Talks } from "./talk.ts";
+import { transcribe, translate } from "./translate.ts";
+import { magneticTurn, point, World } from "./world.ts";
 
 /** A problem the visitor can understand and fix. Its message is shown on screen. */
 export class UserError extends Error {
@@ -18,6 +28,8 @@ export interface Sockets {
   send(tag: string, text: string): void;
   count(tag: string): number;
   close(tag: string, code?: number): void;
+  /** Call `deliver` at this time. */
+  wakeAt(at: number): void;
 }
 
 const DAY = 86_400_000;
@@ -27,8 +39,11 @@ const MB = 1024 * 1024;
 const USER_BYTES = 30 * MB, GUEST_BYTES = 5 * MB;
 const TOTAL_BYTES = 800 * MB; // one free Durable Object may hold as little as 1 GB, and text needs room too
 /** What one person may do in a day, so that nobody can use up the free plan for everyone. */
-const DAILY = { send: 3000, read: 6000, search: 200, suggest: 40, bot: 60 }, GUEST_DAILY = { send: 400, read: 1500, search: 60, suggest: 10, bot: 15 };
-const AI_PER_DAY = 400;
+const DAILY = { send: 3000, read: 6000, search: 200, suggest: 40, bot: 60, translate: 400, hear: 20 }, GUEST_DAILY = { send: 400, read: 1500, search: 60, suggest: 10, bot: 15, translate: 60, hear: 5 };
+/** Shared by everyone, so that the free daily AI allowance lasts until midnight. */
+const AI_PER_DAY = 400, TRANSLATIONS_PER_DAY = 2500, HEARD_PER_DAY = 60;
+const RESTING = "Translation reached today's free limit. It starts again at midnight UTC.";
+const OPEN_WITHIN = 60;
 const MEDIA_LIMITS = { avatar: 300_000, chat: 1_800_000, moment: 1_200_000 };
 const EMOJI = ["❤️", "👍", "😂", "😮", "😢", "🙏"];
 const BOT_ID = "pilot";
@@ -44,7 +59,7 @@ function text(value: unknown, max: number, label: string, required = true): stri
   if (clean.length > max) throw new UserError(`${label} is too long. The limit is ${max} characters.`);
   return clean;
 }
-function id(value: unknown): string {
+export function id(value: unknown): string {
   if (typeof value !== "string" || !/^[\w-]{1,64}$/.test(value)) throw new UserError("Something in this request is not valid.");
   return value;
 }
@@ -62,6 +77,13 @@ function displayName(value: unknown): string {
   const name = text(value, 40, "Name").replace(/\s+/g, " ");
   if (name.toLowerCase() === "pilot") throw new UserError("That name belongs to the AI companion. Choose another one.");
   return name;
+}
+/** A short name for a device, such as "Android, Chrome", taken from what its browser says. */
+function deviceLabel(agent: unknown): string {
+  const a = String(agent ?? ""), find = (list: [RegExp, string][]) => list.find(([rule]) => rule.test(a))?.[1];
+  const system = find([[/iPhone/, "iPhone"], [/iPad/, "iPad"], [/Android/, "Android"], [/Windows/, "Windows"], [/Mac OS/, "Mac"], [/Linux/, "Linux"]]) ?? "Unknown device";
+  const browser = find([[/Edg/, "Edge"], [/SamsungBrowser/, "Samsung Internet"], [/Firefox|FxiOS/, "Firefox"], [/Chrome|CriOS/, "Chrome"], [/Safari/, "Safari"]]);
+  return browser ? `${system}, ${browser}` : system;
 }
 /** One home has a whole block of IPv6 addresses, so all of them count as one visitor. */
 export function network(ip: string): string {
@@ -83,6 +105,14 @@ export function sniff(data: Uint8Array): string | null {
   return null;
 }
 
+/** A recorded heartbeat, with only the values that a heart can have. */
+function readPulse(raw: unknown): { bpm: number; gaps: number[] } {
+  const { bpm, gaps } = (raw ?? {}) as Input;
+  const fits = (value: unknown, low: number, high: number) => Number.isInteger(value) && Number(value) >= low && Number(value) <= high;
+  if (!fits(bpm, 35, 210) || !Array.isArray(gaps) || !gaps.length || gaps.length > 24 || !gaps.every(gap => fits(gap, 200, 2000))) throw new UserError("That heartbeat is not valid.");
+  return { bpm: Number(bpm), gaps };
+}
+
 export class Hub {
   private db: Db;
   private sockets: Sockets;
@@ -90,6 +120,13 @@ export class Hub {
   private later: (work: Promise<unknown>) => void;
   private buckets = new Map<string, { count: number; reset: number }>();
   private days = new Map<string, { day: number; used: number }>();
+  private finder: Finder;
+  private pusher: Pusher;
+  private world: World;
+  private talks: Talks;
+  readonly arcade: Arcade;
+  /** Messages that are being translated right now, with the languages. */
+  private translating = new Map<string, Set<string>>();
 
   constructor(db: Db, sockets: Sockets, env: AiEnv, later: (work: Promise<unknown>) => void) {
     this.db = db;
@@ -97,6 +134,44 @@ export class Hub {
     this.env = env;
     this.later = later;
     db.run(SCHEMA);
+    upgrade(db);
+    this.world = new World({ limit: (...a) => this.limit(...a), spend: (...a) => this.spend(...a) });
+    this.pusher = new Pusher(db);
+    this.finder = new Finder({
+      db, push: (users, event) => this.push(users, event), user: person => this.view(this.user(person)), friends: (a, b) => this.areFriends(a, b),
+      limit: (...a) => this.limit(...a), spend: (...a) => this.spend(...a), alert: person => this.alert(person, true),
+    });
+    const shared = {
+      db, push: (users: string[], event: Push) => this.push(users, event), user: (person: string, viewer: string) => this.view(this.user(person), person === viewer || this.areFriends(person, viewer)),
+      online: (person: string) => this.sockets.count(person) > 0, limit: (...a: Parameters<Hub["limit"]>) => this.limit(...a),
+    };
+    this.arcade = new Arcade({
+      ...shared, lang: person => this.user(person).lang, friends: person => this.friendIds(person),
+      invite: (user, chatId, game, code) => {
+        const chat = this.mustBeAbleToWrite(user, chatId), members = this.memberIds(chat.id);
+        if (members.includes(BOT_ID)) throw new UserError("Pilot does not play yet. Add a computer player instead.");
+        this.deliverTo(members, this.db.tx(() => this.insertMessage(chat.id, user, crypto.randomUUID(), "game", "", { meta: { game, code } })));
+      },
+      entered: (code, user) => { for (const talk of this.talks.open(user, [roomTalk(code)])) this.push([user], { ev: "talk", type: "state", talk }); },
+      left: (code, user) => { if (user) this.talks.leave(user, roomTalk(code)); else this.talks.drop(roomTalk(code)); },
+      quiz: new Quizmaster({ db, env, later, spend: (...a) => this.spend(...a) }),
+    });
+    this.talks = new Talks({
+      ...shared,
+      allow: (user, talk) => {
+        if (talk.startsWith("play-")) { if (this.arcade.codeOf(user) !== talk.slice(5)) throw new UserError("This game is over.", 404); }
+        else if (this.mustBeAbleToWrite(user, talk).kind !== "group") throw new UserError("Group calls work in groups.");
+      },
+      audience: talk => talk.startsWith("play-") ? this.arcade.humans(talk.slice(5)) : this.memberIds(talk),
+      started: (user, talk) => {
+        if (talk.startsWith("play-")) return;
+        this.announce(talk, user, "started a group call");
+        for (const other of this.memberIds(talk)) if (other !== user && !this.blockedEitherWay(user, other)) {
+          this.push([other], { ev: "talk", type: "ring", id: talk, from: shared.user(user, other) });
+          this.alert(other, true);
+        }
+      },
+    });
     if (!db.get("SELECT 1 FROM users WHERE id = ?", BOT_ID)) {
       db.run("INSERT INTO users (id, username, name, bio, status, bot, created, last_seen) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
         BOT_ID, "pilot", "Pilot", "The AI that lives in ChatPilot. Ask me anything.", "Always awake", Date.now(), Date.now());
@@ -148,24 +223,28 @@ export class Hub {
     const username = text(input.username, 20, "Username").toLowerCase();
     if (!USERNAME.test(username) || username.startsWith("guest_")) throw new UserError("A username needs 3 to 20 letters, numbers or underscores.");
     const name = displayName(input.name);
-    const password = this.newPassword(input.password);
+    const password = this.newPassword(input.password), place = this.readPlace(input.place), home = input.home ? this.readHome(input.home) : null;
     if (this.db.get("SELECT 1 FROM users WHERE username = ?", username)) throw new UserError("That username is taken. Try another one.", 409);
     this.newVisitor(ip);
     this.beforeHashing();
     const pass = await hashPassword(password);
     // Checked again because another visitor may have taken the name while the password was hashed.
     if (this.db.get("SELECT 1 FROM users WHERE username = ?", username)) throw new UserError("That username is taken. Try another one.", 409);
-    return this.startSession(this.createUser({ username, name, pass, tz: timezone(input.tz), guest: 0 }));
+    const user = this.createUser({ username, name, pass, tz: timezone(input.tz), guest: 0, lang: language(String(input.lang))?.code ?? "" });
+    this.savePlace(user, place);
+    if (home) this.saveHome(user, home);
+    return this.startSession(user, input);
   }
 
   async guest(input: Input, ip: string): Promise<string> {
-    this.limit(`guest:${network(ip)}`, 10, 3600, "Too many guest visits from this network. Create an account instead.");
+    // A whole class may scan the same code for a game.
+    this.limit(`guest:${network(ip)}`, REGISTER_LIMIT, 3600, "Too many guest visits from this network. Create an account instead.");
     this.newVisitor(network(ip));
     let number: number;
     do number = crypto.getRandomValues(new Uint32Array(1))[0] % 900_000 + 100_000;
     while (this.db.get("SELECT 1 FROM users WHERE username = ?", `guest_${number}`));
-    const user = this.createUser({ username: `guest_${number}`, name: `Guest ${number}`, pass: null, tz: timezone(input.tz), guest: 1 });
-    return this.startSession(user);
+    const user = this.createUser({ username: `guest_${number}`, name: input.name ? displayName(input.name) : `Guest ${number}`, pass: null, tz: timezone(input.tz), guest: 1, lang: language(String(input.lang))?.code ?? "" });
+    return this.startSession(user, input);
   }
 
   private newPassword(value: unknown): string {
@@ -174,11 +253,11 @@ export class Hub {
     return value;
   }
 
-  private createUser(u: { username: string; name: string; pass: string | null; tz: string; guest: number }): string {
+  private createUser(u: { username: string; name: string; pass: string | null; tz: string; guest: number; lang: string }): string {
     const user = crypto.randomUUID(), now = Date.now();
     this.db.tx(() => {
-      this.db.run("INSERT INTO users (id, username, name, pass, tz, guest, created, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        user, u.username, u.name, u.pass, u.tz, u.guest, now, now);
+      this.db.run("INSERT INTO users (id, username, name, pass, tz, guest, created, last_seen, lang) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        user, u.username, u.name, u.pass, u.tz, u.guest, now, now, u.lang);
       this.befriend(user, BOT_ID);
       const chat = this.directChat(user, BOT_ID);
       this.insertMessage(chat, BOT_ID, crypto.randomUUID(), "text",
@@ -202,13 +281,47 @@ export class Hub {
     if (!right && row) this.spend(wrong, 100, 1);
     // Read again, because the password may have been changed while this one was checked.
     if (!right || this.db.get("SELECT pass FROM users WHERE id = ?", row!.id)?.pass !== row!.pass) throw new UserError("That username or password is not right.", 401);
-    return this.startSession(row!.id);
+    return this.startSession(row!.id, input);
   }
 
-  private async startSession(user: string): Promise<string> {
-    const token = newToken();
-    this.db.run("INSERT INTO sessions (token, user_id, expires) VALUES (?, ?, ?)", await hashToken(token), user, Date.now() + SESSION_DAYS * DAY);
+  private async startSession(user: string, input: Input): Promise<string> {
+    const token = newToken(), session = await hashToken(token);
+    // A device that does not say who it is counts as new.
+    const device = await hashToken(typeof input.device === "string" && input.device.length < 100 ? input.device : newToken());
+    this.db.run("INSERT INTO sessions (token, user_id, expires) VALUES (?, ?, ?)", session, user, Date.now() + SESSION_DAYS * DAY);
+    const known = this.db.get("SELECT COUNT(*) AS n, MAX(device = ?) AS same FROM devices WHERE user_id = ?", device, user)!;
+    this.link(user, session, device, deviceLabel(input.agent));
+    if (known.n && !known.same && this.spend(`device:${user}`, 5, 1)) this.warnFriends(user);
     return token;
+  }
+
+  // ---------- Devices ----------
+  private link(user: string, session: string, device: string, label: string) {
+    const now = Date.now();
+    this.db.run("INSERT OR REPLACE INTO session_devices (session, user_id, device) VALUES (?, ?, ?)", session, user, device);
+    this.db.run("INSERT INTO devices (user_id, device, label, first, last) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, device) DO UPDATE SET last = ?, label = ?", user, device, label, now, now, now, label);
+  }
+  /** A line in each one-to-one chat. If an account was stolen, friends can notice it there. */
+  private warnFriends(user: string) {
+    const chats = this.db.all("SELECT c.id, c.last_seq FROM members m JOIN chats c ON c.id = m.chat_id AND c.kind = 'direct' WHERE m.user_id = ?", user);
+    for (const chat of chats) {
+      const other = this.memberIds(chat.id).find(u => u !== user);
+      if (!other || other === BOT_ID || !this.areFriends(user, other)) continue;
+      const read = this.db.get("SELECT read_seq FROM members WHERE chat_id = ? AND user_id = ?", chat.id, other)!.read_seq;
+      this.announce(chat.id, user, "logged in on a new device");
+      // Quiet on purpose: no unread number when everything else was already read.
+      if (read === chat.last_seq) this.db.run("UPDATE members SET read_seq = ? WHERE chat_id = ? AND user_id = ?", read + 1, chat.id, other);
+      this.pushChat(chat.id);
+    }
+  }
+  private devices(user: string, session: string): Device[] {
+    const here = this.db.get("SELECT device FROM session_devices WHERE session = ?", session)?.device;
+    return this.db.all("SELECT * FROM devices WHERE user_id = ? ORDER BY last DESC LIMIT 30", user).map(r => ({ id: r.device, label: r.label, first: r.first, last: r.last, here: r.device === here }));
+  }
+  private removeDevice(user: string, device: string, session: string): Device[] {
+    for (const row of this.db.all("SELECT session FROM session_devices WHERE user_id = ? AND device = ?", user, device)) if (row.session !== session) this.logout(row.session);
+    this.db.run("DELETE FROM devices WHERE user_id = ? AND device = ?", user, device);
+    return this.devices(user, session);
   }
 
   async session(token: string | undefined): Promise<{ user: string; session: string } | null> {
@@ -220,6 +333,8 @@ export class Hub {
 
   logout(session: string): void {
     this.db.run("DELETE FROM sessions WHERE token = ?", session);
+    this.db.run("DELETE FROM session_devices WHERE session = ?", session);
+    this.pusher.forget(session);
     this.sockets.close(`s:${session}`);
   }
 
@@ -232,10 +347,10 @@ export class Hub {
     if (this.sockets.count(user) > 0) return;
     this.db.run("UPDATE users SET last_seen = ? WHERE id = ?", Date.now(), user);
     this.presence(user, false);
-    // Stop the ringing when the caller is gone. The wait covers a short break in the connection.
-    if (!this.db.get("SELECT 1 FROM calls WHERE caller = ? AND state = 'ringing'", user)) return;
+    // Stop the ringing and leave a group call when the person is gone. The wait covers a short break in the connection.
+    if (!this.db.get("SELECT 1 FROM calls WHERE caller = ? AND state = 'ringing'", user) && !this.talks.of(user)) return;
     this.later(new Promise<void>(done => setTimeout(() => {
-      if (this.sockets.count(user) === 0) this.endRinging(user, 0);
+      if (this.sockets.count(user) === 0) { this.endRinging(user, 0); this.talks.leave(user); }
       done();
     }, 8000)));
   }
@@ -274,7 +389,38 @@ export class Hub {
   }
 
   private ops: Record<string, (user: string, data: Input, session: string) => unknown> = {
-    sync: user => this.sync(user),
+    sync: (user, d, session) => this.sync(user, d, session),
+    look: (user, d) => this.look(user, id(d.userId)),
+    skies: user => this.skies(user),
+    forecast: async (user, d) => {
+      const person = id(d.userId);
+      if (person !== user && !this.areFriends(user, person)) throw new UserError("You can only do this with friends.", 403);
+      this.limit(`forecast:${user}`, 40, 60);
+      const place = this.placeOf(this.user(person));
+      return place ? (await this.world.weather([place]))[0] : null;
+    },
+    home: (user, d) => this.setHome(user, d),
+    home_share: (user, d) => this.shareHome(user, id(d.userId), d.on === true),
+    translate: (user, d) => this.translateAgain(user, id(d.messageId)),
+    preview: (user, d) => this.previewTranslation(user, d),
+    hear: (user, d) => this.hear(user, id(d.messageId)),
+    unseal: (user, d) => this.unseal(user, d),
+    compare: (user, d) => this.compare(user, id(d.userId)),
+    devices: (user, _, session) => this.devices(user, session),
+    device_remove: (user, d, session) => this.removeDevice(user, id(d.device), session),
+    push_key: () => this.pusher.publicKey(),
+    push_on: (user, d, session) => this.pusher.save(user, session, d.endpoint),
+    push_off: (_, __, session) => this.pusher.forget(session),
+    later: (user, d) => this.sendLater(user, d),
+    later_cancel: (user, d) => { this.db.run("DELETE FROM later WHERE id = ? AND user_id = ?", id(d.id), user); this.pushLater(user); },
+    aim: (user, d) => this.finder.aim(user, d),
+    pulse: (user, d) => this.pulse(user, d),
+    find_start: (user, d) => this.finder.start(user, d),
+    find_accept: (user, d) => this.finder.accept(user, d),
+    find_stop: (user, d) => this.finder.stop(user, d),
+    find_move: (user, d) => this.finder.move(user, d),
+    find_route: (user, d) => this.finder.route(user, d),
+    find_meet: (user, d) => this.finder.meet(user, d),
     search: (user, d) => this.search(user, d),
     request: (user, d) => this.request(user, d),
     respond: (user, d) => this.respond(user, id(d.userId), d.accept === true),
@@ -312,6 +458,20 @@ export class Hub {
     like: (user, d) => this.like(user, d),
     comment: (user, d) => this.comment(user, d),
     comment_delete: (user, d) => this.deleteComment(user, id(d.commentId)),
+    talk_join: (user, d) => this.talks.join(user, d),
+    talk_leave: user => this.talks.leave(user),
+    talk_set: (user, d) => this.talks.set(user, d),
+    talk_signal: (user, d) => this.talks.signal(user, d),
+    game_open: (user, d) => this.arcade.open(user, d),
+    game_join: (user, d) => this.arcade.join(user, d),
+    game_get: user => this.arcade.get(user),
+    game_set: (user, d) => this.arcade.set(user, d),
+    game_start: user => this.arcade.start(user),
+    game_move: (user, d) => this.arcade.move(user, d),
+    game_live: (user, d) => this.arcade.pass(user, d),
+    game_ask: (user, d) => this.arcade.ask(user, d),
+    game_leave: user => this.arcade.leave(user),
+    game_scores: user => this.arcade.scores(user),
     call_start: (user, d) => this.callStart(user, d),
     call: (user, d) => this.callUpdate(user, d),
   };
@@ -322,9 +482,82 @@ export class Hub {
     return {
       id: row.id, username: row.username, name: row.name, bio: row.bio, avatar: row.avatar, bot,
       // Presence, status and local time are private to friends and people in the same chat.
-      status: close ? row.status : "", tz: close ? row.tz : "UTC",
-      online: bot || (close && this.sockets.count(row.id) > 0), lastSeen: close ? row.last_seen : 0,
+      status: close ? row.status : "", tz: close ? row.tz : "UTC", place: close && !bot ? this.placeOf(row) : null,
+      online: bot || (close && this.sockets.count(row.id) > 0), lastSeen: close ? row.last_seen : 0, lang: close ? row.lang : "",
     };
+  }
+  private placeOf(row: Row): Place | null {
+    const chosen = this.db.get<Place>("SELECT name, lat, lon, region FROM places WHERE user_id = ?", row.id);
+    if (chosen) return { name: chosen.name, lat: chosen.lat, lon: chosen.lon, region: chosen.region };
+    const zone = zonePlace(row.tz);
+    return zone && { name: row.tz.split("/").pop()!.replace(/_/g, " "), lat: zone[0], lon: zone[1], guess: true };
+  }
+  /** Search for a city or an address, or name the place at a position. Visitors need this before they have an account. */
+  async places(d: Input, who: string) {
+    this.limit(`places:${who}`, 60, 300, "That is a lot of searching. Wait a few minutes and try again.");
+    if (d.lat !== undefined) return this.world.around(point(d));
+    return d.kind === "address" ? this.world.addresses(text(d.query, 160, "Address")) : this.world.cities(text(d.query, 60, "City"));
+  }
+  private readPlace(value: unknown): Place {
+    if (!value || typeof value !== "object") throw new UserError("Choose your city from the list.");
+    const d = value as Input, { lat, lon } = point(d), blur = (n: number) => Math.round(n * 100) / 100;
+    return { name: text(d.name, 60, "City"), region: text(d.region, 100, "Region", false), lat: blur(lat), lon: blur(lon) };
+  }
+  private readHome(value: unknown): Address {
+    const d = (value && typeof value === "object" ? value : {}) as Input;
+    return { address: text(d.address, 200, "Address"), ...point(d) };
+  }
+  private savePlace(user: string, p: Place) { this.db.run("INSERT OR REPLACE INTO places (user_id, name, lat, lon, region) VALUES (?, ?, ?, ?, ?)", user, p.name, p.lat, p.lon, p.region ?? ""); }
+  private saveHome(user: string, h: Address) { this.db.run("INSERT OR REPLACE INTO homes (user_id, address, lat, lon) VALUES (?, ?, ?, ?)", user, h.address, h.lat, h.lon); }
+  private setHome(user: string, d: Input): Me {
+    this.limit(`profile:${user}`, 30, 300);
+    const old = this.db.get("SELECT lat, lon FROM homes WHERE user_id = ?", user);
+    if (d.home === null) for (const table of ["homes", "home_shares"]) this.db.run(`DELETE FROM ${table} WHERE user_id = ?`, user);
+    else {
+      const home = this.readHome(d.home);
+      this.saveHome(user, home);
+      // A yes was given for the old address, so it does not count for a new one.
+      if (old && distance({ lat: old.lat, lon: old.lon }, home) > 100) this.db.run("DELETE FROM home_shares WHERE user_id = ?", user);
+    }
+    return this.me(user);
+  }
+  private shareHome(user: string, friend: string, on: boolean): Me {
+    if (!this.areFriends(user, friend) || friend === BOT_ID) throw new UserError("You can only share this with friends.", 403);
+    if (on && !this.db.get("SELECT 1 FROM homes WHERE user_id = ?", user)) throw new UserError("Add your address first.");
+    if (on) this.db.run("INSERT OR IGNORE INTO home_shares (user_id, friend_id) VALUES (?, ?)", user, friend);
+    else this.db.run("DELETE FROM home_shares WHERE user_id = ? AND friend_id = ?", user, friend);
+    this.push([friend], { ev: "user", user: this.view(this.user(user)) }); // an open SkyBeam loads the new distance
+    return this.me(user);
+  }
+  /** The most exact place of `owner` that `viewer` may use. */
+  private spotOf(owner: string, viewer: string): Spot | null {
+    if (owner === viewer || this.db.get("SELECT 1 FROM home_shares WHERE user_id = ? AND friend_id = ?", owner, viewer)) {
+      const home = this.db.get("SELECT * FROM homes WHERE user_id = ?", owner);
+      if (home) return { name: owner === viewer ? home.address : this.placeOf(this.user(owner))?.name ?? "", lat: home.lat, lon: home.lon, kind: "home" };
+    }
+    const place = this.placeOf(this.user(owner));
+    return place && { name: place.name, lat: place.lat, lon: place.lon, kind: place.guess ? "zone" : "city" };
+  }
+  private async look(user: string, other: string): Promise<Look> {
+    if (!this.areFriends(user, other) || other === BOT_ID) throw new UserError("You can only do this with friends.", 403);
+    this.limit(`look:${user}`, 60, 60);
+    const mine = this.spotOf(user, user), theirs = this.spotOf(other, user), known = [mine, theirs].filter(s => s !== null), found = await this.world.weather(known);
+    const weather = (spot: Spot | null) => spot ? found[known.indexOf(spot)] : null;
+    return { mine, theirs, weather: [weather(mine), weather(theirs)], shared: !!this.db.get("SELECT 1 FROM home_shares WHERE user_id = ? AND friend_id = ?", user, other) };
+  }
+  /** The weather where each friend is. */
+  private async skies(user: string): Promise<Record<string, Weather>> {
+    this.limit(`skies:${user}`, 20, 300);
+    const people = [user, ...this.friendIds(user)].filter(u => u !== BOT_ID).slice(0, 60).map(u => ({ id: u, place: this.placeOf(this.user(u)) })).filter(p => p.place);
+    const found = await this.world.weather(people.map(p => p.place!));
+    // The hours and days are left out here, because this list goes out often.
+    return Object.fromEntries(people.flatMap((p, i) => found[i] ? [[p.id, { ...found[i], hours: undefined, days: undefined }]] : []));
+  }
+  /** Facts that help someone tell a friend from a copy of that friend. */
+  private compare(user: string, other: string) {
+    this.limit(`compare:${user}`, 40, 60);
+    const mutual = this.db.get("SELECT COUNT(*) AS n FROM friends a JOIN friends b ON a.b = b.b WHERE a.a = ? AND b.a = ? AND a.b != ?", user, other, BOT_ID)!.n;
+    return { joined: this.user(other).created, since: this.db.get("SELECT created FROM friends WHERE a = ? AND b = ?", user, other)?.created ?? null, mutual };
   }
   private user(userId: string): Row {
     const row = this.db.get("SELECT * FROM users WHERE id = ?", userId);
@@ -350,7 +583,9 @@ export class Hub {
   private me(user: string): Me {
     const row = this.user(user);
     const blocked = this.db.all("SELECT u.* FROM blocks b JOIN users u ON u.id = b.blocked_id WHERE b.user_id = ?", user);
-    return { ...this.view(row), guest: !!row.guest, blocked: blocked.map(r => this.view(r, false)) };
+    const home = this.db.get("SELECT address, lat, lon FROM homes WHERE user_id = ?", user), place = this.placeOf(row);
+    return { ...this.view(row), guest: !!row.guest, blocked: blocked.map(r => this.view(r, false)), home: home ? { address: home.address, lat: home.lat, lon: home.lon } : null,
+      homeFor: this.db.all("SELECT friend_id FROM home_shares WHERE user_id = ?", user).map(r => r.friend_id), north: place ? magneticTurn(place) : 0 };
   }
   private people(user: string) {
     return {
@@ -362,10 +597,43 @@ export class Hub {
   private pushPeople(...users: string[]) {
     for (const user of users) if (user !== BOT_ID) this.push([user], { ev: "people", ...this.people(user) });
   }
-  private sync(user: string): Sync {
+  private async sync(user: string, d: Input, session: string): Promise<Sync> {
     this.endRinging(user, 60_000);
+    // People who were logged in before devices were counted are added without a notice.
+    if (typeof d.device === "string" && d.device.length < 100 && !this.db.get("SELECT 1 FROM session_devices WHERE session = ?", session)) {
+      this.link(user, session, await hashToken(d.device), deviceLabel(d.agent));
+    }
     const chats = this.db.all("SELECT c.* FROM members m JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ?", user);
-    return { me: this.me(user), ...this.people(user), chats: chats.map(c => this.chatView(c, user)) };
+    const room = this.arcade.codeOf(user);
+    return { me: this.me(user), ...this.people(user), chats: chats.map(c => this.chatView(c, user)), find: this.finder.current(user), later: this.laterList(user),
+      talks: this.talks.open(user, [...chats.filter(c => c.kind === "group").map(c => c.id), ...(room ? [roomTalk(room)] : [])]), room };
+  }
+
+  // ---------- Notifications while the app is closed ----------
+  private alert(user: string, urgent = false) {
+    if (user === BOT_ID || (!urgent && this.sockets.count(user) > 0)) return;
+    try { this.limit(`alert:${user}`, 20, 60); } catch { return; }
+    this.later(this.pusher.wake(user, urgent));
+  }
+  /** What a device that was woken up should show. */
+  alerts(user: string): { title: string; body: string; to: string } | null {
+    const call = this.db.get("SELECT c.chat_id, c.video, u.name FROM calls c JOIN users u ON u.id = c.caller WHERE c.callee = ? AND c.state = 'ringing' AND c.created > ?", user, Date.now() - 60_000);
+    if (call) return { title: call.name, body: call.video ? "Incoming video call" : "Incoming voice call", to: `/c/${call.chat_id}` };
+    const talk = this.db.get(`SELECT t.talk, u.name, c.name AS chat FROM talkers t JOIN members m ON m.chat_id = t.talk AND m.user_id = ? JOIN chats c ON c.id = t.talk JOIN users u ON u.id = t.user_id
+      WHERE t.user_id != ? AND t.joined > ? ORDER BY t.joined DESC LIMIT 1`, user, user, Date.now() - 60_000);
+    if (talk) return { title: talk.chat, body: `${talk.name} started a group call`, to: `/c/${talk.talk}` };
+    const seeker = this.finder.asking(user);
+    if (seeker) return { title: this.user(seeker).name, body: "Wants to find you. Open ChatPilot to answer.", to: `/c/${this.directChat(user, seeker)}` };
+    const m = this.db.get(
+      `SELECT m.*, u.name, c.kind AS chat_kind, c.name AS chat_name FROM members p JOIN messages m ON m.chat_id = p.chat_id AND m.seq > p.read_seq JOIN chats c ON c.id = p.chat_id
+       JOIN users u ON u.id = m.user_id WHERE p.user_id = ? AND m.user_id != ? AND m.kind != 'system' AND m.deleted = 0 ORDER BY m.created DESC LIMIT 1`, user, user);
+    const asked = this.db.get("SELECT u.name, q.created FROM requests q JOIN users u ON u.id = q.from_id WHERE q.to_id = ? ORDER BY q.created DESC LIMIT 1", user);
+    if (asked && (!m || asked.created > m.created)) return { title: asked.name, body: "Wants to be friends", to: "/people" };
+    if (!m) return null;
+    if (m.meta && this.sealed(JSON.parse(m.meta))) return { title: m.name, body: "Sent you a sealed message", to: `/c/${m.chat_id}` };
+    const mine = this.db.get("SELECT t.text FROM translations t JOIN users u ON u.lang = t.lang WHERE u.id = ? AND t.message_id = ?", user, m.id)?.text;
+    const what = mine || m.text || ({ photo: "Photo", voice: "Voice message", call: "Missed call", game: "Wants to play a game with you", pulse: "Sent you a heartbeat" } as Record<string, string>)[m.kind] || "New message";
+    return { title: m.chat_kind === "group" ? `${m.name} in ${m.chat_name}` : m.name, body: what.slice(0, 120), to: `/c/${m.chat_id}` };
   }
 
   private search(user: string, d: Input): User[] {
@@ -389,6 +657,7 @@ export class Hub {
     if (this.db.get("SELECT 1 FROM requests WHERE from_id = ? AND to_id = ?", target, user)) return this.respond(user, target, true);
     this.db.run("INSERT OR IGNORE INTO requests (from_id, to_id, created) VALUES (?, ?, ?)", user, target, Date.now());
     this.pushPeople(user, target);
+    this.alert(target);
   }
   private respond(user: string, from: string, accept: boolean) {
     if (!this.db.get("SELECT 1 FROM requests WHERE from_id = ? AND to_id = ?", from, user)) throw new UserError("That request is no longer there.", 404);
@@ -409,9 +678,12 @@ export class Hub {
     if (other === BOT_ID) throw new UserError("Pilot stays with you, but you can ignore it.");
     if (!this.areFriends(user, other)) return;
     this.db.run("DELETE FROM friends WHERE (a = ? AND b = ?) OR (a = ? AND b = ?)", user, other, other, user);
+    this.stopSharing(user, other);
     this.dropCalls(user, other);
+    this.finder.drop(user, other);
     this.pushPeople(user, other);
   }
+  private stopSharing(a: string, b: string) { this.db.run("DELETE FROM home_shares WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)", a, b, b, a); }
   private block(user: string, other: string): Me {
     if (other === BOT_ID || other === user) throw new UserError("You cannot block this account.");
     this.user(other);
@@ -419,8 +691,10 @@ export class Hub {
       this.db.run("INSERT OR IGNORE INTO blocks (user_id, blocked_id) VALUES (?, ?)", user, other);
       this.db.run("DELETE FROM requests WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)", user, other, other, user);
       this.db.run("DELETE FROM friends WHERE (a = ? AND b = ?) OR (a = ? AND b = ?)", user, other, other, user);
+      this.stopSharing(user, other);
     });
     this.dropCalls(user, other);
+    this.finder.drop(user, other);
     this.pushPeople(user, other);
     return this.me(user);
   }
@@ -512,6 +786,7 @@ export class Hub {
     this.announce(chatId, user, "left the group");
     this.db.run("DELETE FROM members WHERE chat_id = ? AND user_id = ?", chatId, user);
     this.db.run("INSERT OR IGNORE INTO left_groups (user_id, chat_id) VALUES (?, ?)", user, chatId);
+    this.talks.leave(user, chatId);
     this.push([user], { ev: "chat_removed", chatId });
     const rest = this.memberIds(chatId);
     if (!rest.length) this.dropChat(chatId);
@@ -523,8 +798,8 @@ export class Hub {
   private dropChat(chatId: string) {
     this.db.tx(() => {
       this.dropMedia("scope = 'chat' AND ref = ?", chatId);
-      this.db.run("DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)", chatId);
-      for (const table of ["messages", "members", "calls", "left_groups"]) this.db.run(`DELETE FROM ${table} WHERE chat_id = ?`, chatId);
+      for (const table of ["reactions", "translations", "seals"]) this.db.run(`DELETE FROM ${table} WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)`, chatId);
+      for (const table of ["messages", "members", "calls", "left_groups", "later"]) this.db.run(`DELETE FROM ${table} WHERE chat_id = ?`, chatId);
       this.db.run("DELETE FROM chats WHERE id = ?", chatId);
     });
   }
@@ -535,12 +810,16 @@ export class Hub {
     if (!row.deleted) {
       for (const r of this.db.all("SELECT user_id, emoji FROM reactions WHERE message_id = ?", row.id)) (reactions[r.emoji] ??= []).push(r.user_id);
     }
+    const meta: Message["meta"] = row.meta && !row.deleted ? JSON.parse(row.meta) : null, closed = row.deleted || this.sealed(meta);
+    const tr = closed ? [] : this.db.all("SELECT lang, text FROM translations WHERE message_id = ?", row.id), waiting = this.translating.get(row.id);
     return {
-      id: row.id, chatId: row.chat_id, seq: row.seq, from: row.user_id, kind: row.kind, at: row.created,
-      text: row.deleted ? "" : row.text, media: row.deleted ? null : row.media, replyTo: row.reply_to,
-      meta: row.meta && !row.deleted ? JSON.parse(row.meta) : null, edited: !!row.edited, deleted: !!row.deleted, reactions,
+      id: row.id, chatId: row.chat_id, seq: row.seq, from: row.user_id, kind: row.kind, at: row.created, ...(tr.length && { tr: Object.fromEntries(tr.map(t => [t.lang, t.text])) }), ...(waiting?.size && { waiting: [...waiting] }),
+      text: closed ? "" : row.text, media: row.deleted ? null : row.media, replyTo: row.reply_to,
+      meta, edited: !!row.edited, deleted: !!row.deleted, reactions,
     };
   }
+  /** A sealed message is closed for both people, so its words never leave the server before it opens. */
+  private sealed(meta: Message["meta"]) { return !!meta?.seal && !meta.opened; }
   private insertMessage(chatId: string, user: string, messageId: string, kind: MessageKind, body: string,
     extra: { media?: string | null; replyTo?: string | null; meta?: Message["meta"] } = {}): Message {
     const seq = this.db.get("SELECT last_seq FROM chats WHERE id = ?", chatId)!.last_seq + 1;
@@ -548,7 +827,7 @@ export class Hub {
       "INSERT INTO messages (chat_id, seq, id, user_id, kind, text, media, reply_to, meta, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       chatId, seq, messageId, user, kind, body, extra.media ?? null, extra.replyTo ?? null, extra.meta ? JSON.stringify(extra.meta) : null, Date.now());
     this.db.run("UPDATE chats SET last_seq = ? WHERE id = ?", seq, chatId);
-    this.db.run("UPDATE members SET read_seq = ? WHERE chat_id = ? AND user_id = ?", seq, chatId, user);
+    if (!extra.meta?.sunrise) this.db.run("UPDATE members SET read_seq = ? WHERE chat_id = ? AND user_id = ?", seq, chatId, user);
     return this.messageView(this.db.get("SELECT * FROM messages WHERE id = ?", messageId)!);
   }
   private announce(chatId: string, user: string, body: string) {
@@ -566,7 +845,8 @@ export class Hub {
       return this.messageView(existing);
     }
     this.perDay(user, "send");
-    const kind = d.kind === "photo" || d.kind === "voice" ? d.kind : "text";
+    const kind = d.kind === "photo" || d.kind === "voice" || d.kind === "pulse" ? d.kind : "text", seal = d.seal ? this.readSeal(d.seal) : null;
+    if (seal && (kind !== "text" || chat.kind !== "direct" || this.memberIds(chat.id).includes(BOT_ID))) throw new UserError("Sealed messages work between two friends.");
     const body = text(d.text, 4000, "Message", kind === "text");
     let replyTo: string | null = null;
     if (d.replyTo) {
@@ -575,18 +855,184 @@ export class Hub {
     }
     const message = this.db.tx(() => {
       let media: string | null = null, meta: Message["meta"] = null;
-      if (kind !== "text") {
+      if (kind === "pulse") meta = readPulse(d.meta);
+      else if (kind !== "text") {
         media = this.claimMedia(user, d.media, "chat", chat.id, kind === "photo" ? "image/" : "audio/");
         const number = (v: unknown, max: number) => Math.min(max, Math.max(1, Math.round(Number(v)) || 1));
         const raw = (d.meta ?? {}) as Input;
         meta = kind === "photo" ? { w: number(raw.w, 4000), h: number(raw.h, 4000) } : { seconds: number(raw.seconds, 600) };
       }
+      if (seal) {
+        meta = { seal: seal.at ? { at: seal.at } : { hint: seal.hint } };
+        this.db.run("INSERT INTO seals (message_id, at, lat, lon) VALUES (?, ?, ?, ?)", messageId, seal.at ?? null, seal.spot?.lat ?? null, seal.spot?.lon ?? null);
+      }
       return this.insertMessage(chat.id, user, messageId, kind, body, { media, replyTo, meta });
     });
+    if (seal?.at) this.sockets.wakeAt(seal.at);
     const members = this.memberIds(chat.id);
-    this.push(members, { ev: "message", message });
+    this.deliverTo(members, message);
     if (chat.kind === "direct" && members.includes(BOT_ID)) this.later(this.answerAsBot(chat.id, user));
     return message;
+  }
+
+  /** Send a saved message to everyone in the chat, then each translation as soon as it is ready. */
+  private deliverTo(members: string[], message: Message) {
+    const langs = this.translateFor(message, members);
+    this.push(members, { ev: "message", message: langs.length ? { ...message, waiting: langs } : message });
+    for (const member of members) if (member !== message.from && !langs.includes(this.db.get("SELECT lang FROM users WHERE id = ?", member)?.lang)) this.alert(member);
+  }
+
+  // ---------- Every reader gets the message in their own language ----------
+  /** Start translating for the members who read another language, and return those languages. */
+  private translateFor(message: Message, members: string[]): string[] {
+    if (!message.text || members.includes(BOT_ID) || !["text", "photo"].includes(message.kind)) return [];
+    const from = this.db.get("SELECT lang FROM users WHERE id = ?", message.from)?.lang ?? "";
+    const langs = [...new Set(members.filter(m => m !== message.from).map(m => this.user(m).lang as string))].filter(lang => needsTranslation(message.text, from, lang)).slice(0, 5);
+    if (!langs.length || !this.mayTranslate(message.from, message.text, langs.length)) return [];
+    this.translating.set(message.id, new Set(langs));
+    this.later(this.translateInto(message.id, langs).then(() => {
+      for (const member of members) if (member !== message.from && langs.includes(this.db.get("SELECT lang FROM users WHERE id = ?", member)?.lang)) this.alert(member);
+    }));
+    return langs;
+  }
+  /** Long messages cost the AI more, so they count several times. */
+  private mayTranslate(user: string, body: string, times = 1): boolean {
+    for (let i = Math.ceil(body.length / 600) * times; i > 0; i--) if (!this.allowance(user, "translate", 5) || !this.spend("translate", TRANSLATIONS_PER_DAY, 10)) return false;
+    return true;
+  }
+  /** A few earlier messages, so that a short answer such as "no" can be understood. */
+  private before(chatId: string, seq: number, writer: string): string[] {
+    return this.db.all("SELECT user_id, text, meta FROM messages WHERE chat_id = ? AND seq < ? AND kind = 'text' AND deleted = 0 ORDER BY seq DESC LIMIT 4", chatId, seq)
+      .filter(m => !this.sealed(m.meta && JSON.parse(m.meta))).slice(0, 3).reverse().map(m => `${m.user_id === writer ? "WRITER" : "FRIEND"}: ${m.text.slice(0, 200).replace(/\s+/g, " ")}`);
+  }
+  /** Resolves to false when a language could not be done. Then people see the original text. */
+  private async translateInto(messageId: string, langs: string[]): Promise<boolean> {
+    const row = this.db.get("SELECT * FROM messages WHERE id = ?", messageId);
+    if (!row) return false;
+    const said = this.db.get("SELECT text FROM translations WHERE message_id = ? AND lang = 'said'", messageId)?.text, body: string = said ?? row.text;
+    const done = await Promise.all(langs.map(async lang => {
+      const result = await translate(this.env, body, lang, this.before(row.chat_id, row.seq, row.user_id)).catch(error => { console.warn("not translated", lang, error.message); return null; });
+      const now = this.db.get("SELECT text, deleted FROM messages WHERE id = ?", messageId);
+      if (!now || now.deleted || now.text !== row.text) return true; // edited or deleted meanwhile, and the edit has its own translation
+      if (result) this.db.run("INSERT OR REPLACE INTO translations (message_id, lang, text) VALUES (?, ?, ?)", messageId, lang, result);
+      const open = this.translating.get(messageId);
+      open?.delete(lang);
+      if (!open?.size) this.translating.delete(messageId);
+      this.pushUpdate(messageId);
+      return !!result;
+    }));
+    return done.every(Boolean);
+  }
+  private readable(user: string, messageId: string): Row {
+    const row = this.db.get("SELECT * FROM messages WHERE id = ? AND deleted = 0", messageId);
+    if (!row || row.seq <= this.mustBeMember(user, row.chat_id).since || this.sealed(row.meta && JSON.parse(row.meta))) throw new UserError("That message is gone.", 404);
+    return row;
+  }
+  /** One message on request, for example an older one. */
+  private async translateAgain(user: string, messageId: string) {
+    this.limit(`translate:${user}`, 30, 60);
+    const row = this.readable(user, messageId), lang = this.user(user).lang, words = row.text || this.db.get("SELECT text FROM translations WHERE message_id = ? AND lang = 'said'", messageId)?.text;
+    if (!lang) throw new UserError("Choose your language on the Me page first.");
+    if (!words) throw new UserError("There is nothing to translate in this message.");
+    if (!this.mayTranslate(user, words)) throw new UserError(RESTING, 429);
+    if (!await this.translateInto(messageId, [lang])) throw new UserError("This could not be translated safely, so you see the original. Try again in a moment.");
+  }
+  /** Shows the writer what the friend will read, and what that means in the writer's own language. */
+  private async previewTranslation(user: string, d: Input): Promise<{ text: string; back: string | null }> {
+    this.limit(`translate:${user}`, 30, 60);
+    const chat = this.mustBeAbleToWrite(user, id(d.chatId)), body = text(d.text, 2000, "Message"), other = this.memberIds(chat.id).find(u => u !== user), mine = this.user(user).lang || "en";
+    const lang = chat.kind === "direct" && other ? this.user(other).lang : "";
+    if (!lang) throw new UserError("Your friend has not chosen a language yet.");
+    if (!this.mayTranslate(user, body, 2)) throw new UserError(RESTING, 429);
+    const result = await translate(this.env, body, lang, this.before(chat.id, Number.MAX_SAFE_INTEGER, user)).catch(() => { throw new UserError("The translator is busy. Your friend gets the original text, and can tap Translate later."); });
+    return { text: result, back: await translate(this.env, result, mine).catch(() => null) };
+  }
+  /** The words of a voice message, and their translation for the person who asked. */
+  private async hear(user: string, messageId: string) {
+    this.limit(`hear:${user}`, 10, 60);
+    const row = this.readable(user, messageId), lang: string = this.user(user).lang;
+    if (row.kind !== "voice") throw new UserError("Only voice messages can be turned into text.");
+    let said = this.db.get("SELECT text FROM translations WHERE message_id = ? AND lang = 'said'", messageId)?.text;
+    if (said === undefined) {
+      if ((JSON.parse(row.meta ?? "{}").seconds ?? 0) > 120) throw new UserError("Voice messages up to 2 minutes can be turned into text.");
+      if (!this.allowance(user, "hear", 1) || !this.spend("hear", HEARD_PER_DAY, 1)) throw new UserError("Voice to text reached today's free limit. It starts again at midnight UTC.", 429);
+      said = await transcribe(this.env, this.db.get("SELECT data FROM media WHERE id = ?", row.media)!.data).catch(() => { throw new UserError("The voice message could not be turned into text. Try again in a moment."); });
+      if (!said) throw new UserError("No words were heard in this voice message.");
+      this.readable(user, messageId);
+      this.db.run("INSERT OR REPLACE INTO translations (message_id, lang, text) VALUES (?, 'said', ?)", messageId, said);
+      this.pushUpdate(messageId);
+    }
+    const from = this.user(row.user_id).lang;
+    if (lang && needsTranslation(said!, from === lang ? "" : from, lang) && this.mayTranslate(user, said!)) await this.translateInto(messageId, [lang]);
+  }
+
+  // ---------- Sealed messages ----------
+  private readSeal(value: unknown): { at?: number; hint?: string; spot?: { lat: number; lon: number } } {
+    const d = (value && typeof value === "object" ? value : {}) as Input;
+    if (d.at !== undefined) {
+      const at = Number(d.at), wait = at - Date.now();
+      if (!Number.isSafeInteger(at) || wait < 30_000) throw new UserError("Choose a time in the future.");
+      if (wait > 10 * 366 * DAY) throw new UserError("Choose a time within the next ten years.");
+      return { at };
+    }
+    return { hint: text(d.hint, 80, "The hint"), spot: point(d) };
+  }
+  private openSeal(messageId: string) {
+    this.db.run("DELETE FROM seals WHERE message_id = ?", messageId);
+    const row = this.db.get("SELECT * FROM messages WHERE id = ? AND deleted = 0", messageId);
+    if (!row) return;
+    this.db.run("UPDATE messages SET meta = ? WHERE id = ?", JSON.stringify({ ...JSON.parse(row.meta), opened: true }), messageId);
+    const message = this.messageView({ ...row, meta: JSON.stringify({ ...JSON.parse(row.meta), opened: true }) }), members = this.memberIds(row.chat_id);
+    this.translateFor(message, members);
+    this.pushUpdate(messageId);
+    for (const member of members) if (member !== row.user_id) this.alert(member);
+  }
+  /** The friend stands somewhere. The answer says how far away the right place is, but never where it is on a map. */
+  private unseal(user: string, d: Input): { metres: number; way: string } | null {
+    this.limit(`unseal:${user}`, 20, 120, "Walk a little first, then try again.");
+    const messageId = id(d.messageId), row = this.db.get("SELECT * FROM messages WHERE id = ? AND deleted = 0", messageId), seal = this.db.get("SELECT * FROM seals WHERE message_id = ?", messageId);
+    if (!row || !seal || seal.lat === null) throw new UserError("This message is already open or gone.", 404);
+    this.mustBeMember(user, row.chat_id);
+    if (row.user_id === user) throw new UserError("Only your friend can open this one.", 403);
+    const here = point(d), there = { lat: seal.lat, lon: seal.lon }, far = distance(here, there);
+    if ((Number(d.acc) || 9999) > 150) throw new UserError("Your position is not exact enough yet. Try again outside.");
+    if (far > OPEN_WITHIN) return { metres: Math.round(far / 10) * 10, way: wind(bearing(here, there)) };
+    this.openSeal(messageId);
+    return null;
+  }
+
+  // ---------- Messages that wait for a friend's sunrise ----------
+  private laterList(user: string): Later[] {
+    return this.db.all("SELECT * FROM later WHERE user_id = ? ORDER BY due", user).map(r => ({ id: r.id, chatId: r.chat_id, text: r.text, due: r.due }));
+  }
+  private pushLater(user: string) { this.push([user], { ev: "later", later: this.laterList(user) }); }
+  private sendLater(user: string, d: Input) {
+    this.limit(`send:${user}`, 40, 10);
+    const chat = this.mustBeAbleToWrite(user, id(d.chatId)), messageId = id(d.id), other = this.memberIds(chat.id).find(u => u !== user);
+    if (chat.kind !== "direct" || !other || other === BOT_ID) throw new UserError("Sunrise messages work between two friends.");
+    if (this.db.get("SELECT 1 FROM later WHERE id = ? UNION SELECT 1 FROM messages WHERE id = ?", messageId, messageId)) return this.pushLater(user);
+    if (this.laterList(user).length >= 20) throw new UserError("You already have 20 messages waiting for sunrise.");
+    this.perDay(user, "send");
+    const body = text(d.text, 4000, "Message"), place = this.placeOf(this.user(other));
+    const due = place && nextSunrise(place, Date.now());
+    if (!due) throw new UserError("There is no sunrise there in the next day.");
+    this.db.run("INSERT INTO later (id, chat_id, user_id, text, due, created) VALUES (?, ?, ?, ?, ?, ?)", messageId, chat.id, user, body, due, Date.now());
+    this.sockets.wakeAt(due);
+    this.pushLater(user);
+  }
+  /** Send what is due, and return the time of the next one. */
+  deliver(now = Date.now()): number | null {
+    for (const row of this.db.all("SELECT * FROM later WHERE due <= ? ORDER BY due LIMIT 200", now)) {
+      this.db.run("DELETE FROM later WHERE id = ?", row.id);
+      try {
+        this.mustBeAbleToWrite(row.user_id, row.chat_id);
+        const message = this.db.tx(() => this.insertMessage(row.chat_id, row.user_id, row.id, "text", row.text, { meta: { sunrise: true } }));
+        this.deliverTo(this.memberIds(row.chat_id), message);
+      } catch (error) { if (!(error instanceof UserError)) console.error("sunrise message failed", error); } // no longer friends
+      this.pushLater(row.user_id);
+    }
+    for (const row of this.db.all("SELECT message_id FROM seals WHERE at <= ? LIMIT 200", now)) this.openSeal(row.message_id);
+    return this.db.get("SELECT MIN(due) AS due FROM (SELECT MIN(due) AS due FROM later UNION ALL SELECT MIN(at) FROM seals)")?.due ?? null;
   }
 
   private async answerAsBot(chatId: string, user: string) {
@@ -609,7 +1055,7 @@ export class Hub {
   }
   private ownMessage(user: string, messageId: string): Row {
     const row = this.db.get("SELECT * FROM messages WHERE id = ?", messageId);
-    if (!row || row.user_id !== user || row.deleted || !["text", "photo", "voice"].includes(row.kind)) throw new UserError("You can only change your own messages.", 403);
+    if (!row || row.user_id !== user || row.deleted || !["text", "photo", "voice", "pulse"].includes(row.kind)) throw new UserError("You can only change your own messages.", 403);
     return row;
   }
   private pushUpdate(messageId: string): void {
@@ -622,7 +1068,11 @@ export class Hub {
     const row = this.ownMessage(user, id(d.messageId));
     this.mustBeAbleToWrite(user, row.chat_id);
     if (row.kind !== "text") throw new UserError("Only text messages can be edited.");
+    if (this.sealed(row.meta && JSON.parse(row.meta))) throw new UserError("A sealed message cannot be changed. You can delete it.");
     this.db.run("UPDATE messages SET text = ?, edited = 1 WHERE id = ?", text(d.text, 4000, "Message"), row.id);
+    this.db.run("DELETE FROM translations WHERE message_id = ?", row.id);
+    this.translating.delete(row.id);
+    this.translateFor(this.messageView({ ...row, text: this.db.get("SELECT text FROM messages WHERE id = ?", row.id)!.text }), this.memberIds(row.chat_id));
     this.pushUpdate(row.id);
   }
   private remove(user: string, messageId: string) {
@@ -630,10 +1080,18 @@ export class Hub {
     this.mustBeMember(user, row.chat_id);
     this.db.tx(() => {
       this.db.run("UPDATE messages SET text = '', media = NULL, meta = NULL, deleted = 1 WHERE id = ?", row.id);
-      this.db.run("DELETE FROM reactions WHERE message_id = ?", row.id);
+      for (const table of ["reactions", "translations", "seals"]) this.db.run(`DELETE FROM ${table} WHERE message_id = ?`, row.id);
       if (row.media) this.dropMedia("id = ?", row.media);
     });
     this.pushUpdate(row.id);
+  }
+  /** Passes one heartbeat on to a friend. It is never stored. */
+  private pulse(user: string, d: Input) {
+    const friend = id(d.userId), bpm = d.bpm === null ? null : Number(d.bpm), at = Number(d.at ?? 0);
+    if (!this.areFriends(user, friend)) throw new UserError("You can only share this with friends.", 403);
+    if ((bpm !== null && !(Number.isInteger(bpm) && bpm >= 35 && bpm <= 210)) || !Number.isFinite(at)) throw new UserError("That heartbeat is not valid.");
+    this.limit(`pulse:${user}`, 130, 30);
+    this.push([friend], { ev: "pulse", userId: user, bpm, at });
   }
   private react(user: string, d: Input) {
     const row = this.db.get("SELECT * FROM messages WHERE id = ? AND deleted = 0", id(d.messageId));
@@ -659,13 +1117,22 @@ export class Hub {
     this.limit(`suggest:${user}`, 12, 60, "That is a lot of suggestions. Wait a minute and try again.");
     const chat = this.mustBeMember(user, id(d.chatId));
     const tone: Tone = ["friendly", "funny", "caring", "formal"].includes(String(d.tone)) ? d.tone as Tone : "friendly";
-    const rows = this.db.all("SELECT m.user_id, m.kind, m.text FROM messages m WHERE m.chat_id = ? AND m.seq > ? AND m.deleted = 0 AND m.kind != 'system' ORDER BY m.seq DESC LIMIT 12", chat.id, chat.since);
+    const env = this.allowance(user, "suggest", 1) && this.spend("ai", AI_PER_DAY, 5) ? this.env : { AI_OFF: "1" };
+    const draft = String(d.draft ?? "").trim().slice(0, 1000);
+    // Older versions of the app expect plain texts, so the labels travel beside them.
+    const send = ({ suggestions, ai }: { suggestions: { label: string; text: string }[]; ai: boolean }) => ({ suggestions: suggestions.map(s => s.text), labels: suggestions.map(s => s.label), ai });
+    if (draft) return send(await polish(env, draft, tone));
+    const rows = this.db.all("SELECT m.user_id, m.kind, m.text, m.meta FROM messages m WHERE m.chat_id = ? AND m.seq > ? AND m.deleted = 0 AND m.kind != 'system' ORDER BY m.seq DESC LIMIT 12", chat.id, chat.since).filter(m => !this.sealed(m.meta && JSON.parse(m.meta)));
     // Names are replaced, and each message stays on one line so it cannot pretend to be written by someone else.
     const friends = [...new Set(rows.map(m => m.user_id).filter(u => u !== user))];
     const who = (person: string) => person === user ? "ME" : friends.length > 1 ? `FRIEND ${friends.indexOf(person) + 1}` : "FRIEND";
     const transcript = rows.reverse().map(m => `${who(m.user_id)}: ${m.text.slice(0, 500).replace(/\s+/g, " ") || `[${m.kind}]`}`).join("\n");
-    const env = this.allowance(user, "suggest", 1) && this.spend("ai", AI_PER_DAY, 5) ? this.env : { AI_OFF: "1" };
-    return suggestReplies(env, transcript || "(no messages yet, suggest a way to start the chat)", tone);
+    const newest = rows.at(-1), last = newest && newest.user_id !== user ? String(newest.text).slice(0, 500) || "?" : "";
+    const time = new Intl.DateTimeFormat("en", { weekday: "long", hour: "numeric", minute: "2-digit", timeZone: this.user(user).tz || "UTC" }).format(new Date());
+    // With translation on, everyone writes in their own language, and the friend receives theirs.
+    const own = rows.findLast(m => m.user_id === user && String(m.text).split(/\s+/).length > 2)?.text as string | undefined, mine = language(this.user(user).lang);
+    const voice = !mine ? {} : own ? { lang: "the language and writing that ME uses in ME's own newest message, even when the others write in another language", like: own.slice(0, 300) } : { lang: mine.ask, like: "" };
+    return send(await suggestReplies(env, { transcript, last, time, ...voice, own: this.db.all("SELECT text FROM messages WHERE chat_id = ? AND user_id = ? AND seq > ? AND deleted = 0 AND kind = 'text' ORDER BY seq DESC LIMIT 100", chat.id, user, chat.since).map(m => m.text).join("\n") }, tone));
   }
 
   // ---------- Photos and voice messages ----------
@@ -721,6 +1188,8 @@ export class Hub {
       if (d.bio !== undefined) set("bio", text(d.bio, 160, "About you", false));
       if (d.status !== undefined) set("status", text(d.status, 60, "Status", false));
       if (d.tz !== undefined) set("tz", timezone(d.tz));
+      if (d.lang !== undefined) this.db.run("UPDATE users SET lang = ? WHERE id = ?", language(String(d.lang))?.code ?? "", user);
+      if (d.place !== undefined) this.savePlace(user, this.readPlace(d.place));
       if (d.avatar !== undefined) {
         const media = d.avatar === null ? null : this.claimMedia(user, d.avatar, "avatar", user, "image/");
         this.dropMedia("owner = ? AND scope = 'avatar' AND ref IS NOT NULL AND id != ?", user, media ?? "");
@@ -764,6 +1233,9 @@ export class Hub {
     this.erase(user);
   }
   private erase(user: string) {
+    this.finder.drop(user);
+    this.talks.leave(user);
+    this.arcade.leave(user);
     const contacts = [...this.contacts(user)];
     const chats = this.db.all("SELECT c.id, c.kind, c.owner FROM members m JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ?", user);
     for (const chat of chats) {
@@ -788,7 +1260,9 @@ export class Hub {
       for (const table of ["likes", "comments"]) {
         this.db.run(`DELETE FROM ${table} WHERE user_id = ? OR moment_id IN (SELECT id FROM moments WHERE user_id = ?)`, user, user);
       }
-      for (const table of ["moments", "members", "reactions", "sessions", "left_groups"]) this.db.run(`DELETE FROM ${table} WHERE user_id = ?`, user);
+      for (const table of ["moments", "members", "reactions", "sessions", "left_groups", "places", "homes", "home_shares", "later", "devices", "session_devices", "pushes", "wins"]) this.db.run(`DELETE FROM ${table} WHERE user_id = ?`, user);
+      this.db.run("DELETE FROM home_shares WHERE friend_id = ?", user);
+      for (const table of ["translations", "seals"]) this.db.run(`DELETE FROM ${table} WHERE message_id IN (SELECT id FROM messages WHERE deleted = 1 AND user_id = ?)`, user);
       for (const friend of this.friendIds(user)) this.db.run("DELETE FROM friends WHERE a = ? AND b = ?", friend, user);
       this.db.run("DELETE FROM friends WHERE a = ?", user);
       this.db.run("DELETE FROM requests WHERE from_id = ? OR to_id = ?", user, user);
@@ -882,10 +1356,11 @@ export class Hub {
     if (this.db.get("SELECT 1 FROM calls WHERE id = ?", callId)) throw new UserError("Something in this request is not valid.");
     this.db.run("INSERT INTO calls (id, chat_id, caller, callee, video, state, created) VALUES (?, ?, ?, ?, ?, 'ringing', ?)", callId, chat.id, user, callee, d.video === true ? 1 : 0, Date.now());
     this.push([callee], { ev: "call", type: "ring", callId, chatId: chat.id, from: this.view(this.user(user)), video: d.video === true });
+    this.alert(callee, true);
     return { reachable: this.sockets.count(callee) > 0 };
   }
   inCall(user: string): boolean {
-    return !!this.db.get("SELECT 1 FROM calls WHERE caller = ? OR callee = ?", user, user);
+    return !!this.talks.of(user) || !!this.db.get("SELECT 1 FROM calls WHERE caller = ? OR callee = ?", user, user);
   }
   /** End calls that nobody answered, for example because the caller's connection was lost. */
   private endRinging(user: string, olderThan: number) {
@@ -935,6 +1410,10 @@ export class Hub {
   // ---------- Housekeeping, every few hours ----------
   clean(now = Date.now()) {
     this.db.run("DELETE FROM sessions WHERE expires < ?", now);
+    for (const table of ["session_devices", "pushes"]) this.db.run(`DELETE FROM ${table} WHERE session NOT IN (SELECT token FROM sessions)`);
+    this.finder.clean(now);
+    this.talks.clean();
+    this.arcade.clean(now);
     this.db.run("DELETE FROM calls WHERE created < ?", now - DAY / 2);
     this.db.run("DELETE FROM daily WHERE day < ?", Math.floor(now / DAY));
     this.dropMedia("ref IS NULL AND created < ?", now - DAY);

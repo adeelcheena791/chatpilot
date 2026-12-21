@@ -2,9 +2,13 @@
 import { useSignal } from "@preact/signals";
 import { useEffect } from "preact/hooks";
 import type { Chat, User } from "../shared/types.ts";
-import { ago, shortTime } from "./lib.ts";
+import { ago, clock, shortTime } from "./lib.ts";
 import { ask, chatName, chats, friends, go, incoming, me, openChatId, otherPerson, outgoing, preview, problem, say, sortedChats, typing, unread } from "./store.ts";
-import { Avatar, confirmThen, Field, Icon, IconButton, Link, LocalTime, Modal, Sky } from "./ui.tsx";
+import { Earth } from "./globe.tsx";
+import { Lookalike } from "./shield.tsx";
+import { MyWeather } from "./forecast.tsx";
+import { degrees, looks, weathers } from "./weather.ts";
+import { Avatar, confirmThen, Field, Icon, IconButton, Link, LocalTime, minute, Modal, Sky } from "./ui.tsx";
 
 export function ChatList() {
   const making = useSignal(false), filter = useSignal("");
@@ -14,6 +18,7 @@ export function ChatList() {
       <header class="panel-top"><h1>Chats</h1><IconButton icon="plus" label="New group" onClick={() => { making.value = true; }} /></header>
       {chats.value.length > 6 && <label class="search"><Icon name="search" size={18} /><input type="search" placeholder="Find a chat" aria-label="Find a chat" value={filter.value} onInput={e => { filter.value = e.currentTarget.value; }} /></label>}
       {incoming.value.length > 0 && <Link to="/people" class="notice">{incoming.value.length === 1 ? `${incoming.value[0].name} wants to be friends` : `${incoming.value.length} people want to be friends`}</Link>}
+      {(!me.value!.lang || me.value!.place?.guess) && <Link to="/me" class="notice">{!me.value!.lang ? "Choose your language, and friends' messages arrive in it" : "Add your city, so SkyBeam can show the right distance"}</Link>}
       <nav class="chat-list" aria-label="Your chats">{shown.map(chat => <ChatRow key={chat.id} chat={chat} />)}</nav>
       {friends.value.length <= 1 && <div class="empty"><p>Your chats get better with friends.</p><Link to="/people" class="primary">Add a friend</Link></div>}
       {making.value && <NewGroup onClose={() => { making.value = false; }} />}
@@ -26,7 +31,7 @@ function ChatRow({ chat }: { chat: Chat }) {
   const author = last && last.from === me.value!.id ? "You: " : last && chat.kind === "group" ? `${chat.members.find(m => m.user.id === last.from)?.user.name ?? "Someone"}: ` : "";
   return (
     <Link to={`/c/${chat.id}`} class={`chat-row ${count ? "unread" : ""}`} aria-current={openChatId.value === chat.id ? "page" : undefined}>
-      <Avatar user={other} name={chat.name} size={50} />
+      <Avatar user={other} name={chat.name} size={50} ring />
       <span class="chat-text">
         <span><strong>{chatName(chat)}</strong>{last && <time>{shortTime(last.at)}</time>}</span>
         <span><span class="last"><bdi>{writing ? "Typing…" : last ? (last.kind === "system" ? author.replace(": ", " ") : author) + preview(last) : "Say hello"}</bdi></span>{count > 0 && <b class="count" aria-label={`${count} unread`}>{count > 99 ? "99+" : count}</b>}</span>
@@ -75,6 +80,8 @@ export function People() {
     return () => clearTimeout(timer);
   }, [query.value]);
   const known = new Set(friends.value.map(f => f.id)), asked = new Set(outgoing.value.map(u => u.id));
+  const home = me.value!.place, pins = friends.value.filter(f => f.place).map(f => ({ ...f.place!, label: f.name.split(" ")[0], note: clock(f.tz) }));
+  minute.value;
   return (
     <div class="page">
       <header class="page-top"><h1>People</h1><button type="button" class="primary" onClick={shareLink}><Icon name="link" size={18} /> Share my link</button></header>
@@ -85,17 +92,20 @@ export function People() {
           : asked.has(user.id) ? <span class="quiet">Request sent</span> : <button type="button" class="primary" onClick={() => addFriend(user)}>Add friend</button>}</PersonRow>
       ))}</ul> : <p class="quiet">Nobody matches that. Check the spelling, or share your link so they can find you.</p>}</section>}
 
+      {!query.value && <MyWeather />}
+      {!query.value && <Link to="/near" class="near-link"><Icon name="sound" size={26} /><span><strong>Sound messages</strong><small>Send text to the phone beside you, even without internet</small></span></Link>}
       {incoming.value.length > 0 && <section><h2>Friend requests</h2><ul class="people">{incoming.value.map(user => (
-        <PersonRow key={user.id} user={user} onOpen={() => { card.value = user; }}>
+        <PersonRow key={user.id} user={user} below={<Lookalike user={user} />} onOpen={() => { card.value = user; }}>
           <button type="button" class="plain" onClick={() => ask("respond", { userId: user.id, accept: false }).catch(problem)}>Decline</button>
           <button type="button" class="primary" onClick={() => ask("respond", { userId: user.id, accept: true }).then(() => say(`You and ${user.name} are friends`), problem)}>Accept</button>
         </PersonRow>
       ))}</ul></section>}
 
+      {home && pins.length > 0 && !query.value && <div class="friends-earth"><Earth centre={home} pins={[...pins, { ...home, label: "You", colour: "#8fbeff", me: true }]} label={`The Earth now, with ${pins.length === 1 ? "one friend" : `${pins.length} friends`} on it`} /></div>}
       <section><h2>Friends</h2><div class="friend-skies">{friends.value.map(user => (
         <button type="button" key={user.id} class="friend" onClick={() => openChat(user)}>
-          <Sky tz={user.bot ? me.value!.tz : user.tz}><Avatar user={user} size={56} /></Sky>
-          <span><strong>{user.name}</strong><small>{user.status || (user.bot ? "Your AI companion" : user.online ? "Online" : `Last here ${ago(user.lastSeen)}`)}</small>{!user.bot && <small><LocalTime tz={user.tz} /></small>}</span>
+          <Sky tz={user.bot ? me.value!.tz : user.tz} weather={weathers.value[user.id] && looks(weathers.value[user.id]).effect}><Avatar user={user} size={56} /></Sky>
+          <span><strong>{user.name}</strong><small>{user.status || (user.bot ? "Your AI companion" : user.online ? "Online" : `Last here ${ago(user.lastSeen)}`)}</small>{!user.bot && <small><LocalTime tz={user.tz} /></small>}{weathers.value[user.id] && <small>{degrees(weathers.value[user.id].temp)} and {looks(weathers.value[user.id], true).word.toLowerCase()} in {user.place?.name}</small>}</span>
         </button>
       ))}</div>
         {friends.value.length <= 1 && <p class="quiet">Share your link with someone. When they open it, they can add you with one tap.</p>}</section>
@@ -108,8 +118,8 @@ export function People() {
   );
 }
 
-const PersonRow = ({ user, onOpen, children }: { user: User; onOpen(): void; children: any }) => (
-  <li><button type="button" class="person" onClick={onOpen}><Avatar user={user} size={44} /><span><strong>{user.name}</strong><small>@{user.username}</small></span></button><span class="row-actions">{children}</span></li>
+const PersonRow = ({ user, onOpen, children, below }: { user: User; onOpen(): void; children: any; below?: any }) => (
+  <li><button type="button" class="person" onClick={onOpen}><Avatar user={user} size={44} /><span><strong>{user.name}</strong><small>@{user.username}</small></span></button><span class="row-actions">{children}</span>{below}</li>
 );
 
 export function PersonCard({ user: start, onClose }: { user: User; onClose(): void }) {
@@ -122,6 +132,7 @@ export function PersonCard({ user: start, onClose }: { user: User; onClose(): vo
       <p class="handle">@{user.username}{friend && !user.bot && <>, <LocalTime tz={user.tz} /></>}</p>
       {user.status && <p class="card-status" dir="auto">{user.status}</p>}
       {user.bio && <p class="bio" dir="auto">{user.bio}</p>}
+      {!self && !friend && <Lookalike user={user} />}
       {!self && <div class="buttons">
         {!user.bot && (blocked ? <button type="button" class="plain" onClick={() => ask<typeof me.value>("unblock", { userId: user.id }).then(v => { me.value = v; }, problem)}>Unblock</button> : <button type="button" class="plain bad" onClick={block}>Block</button>)}
         {friend && !user.bot && <button type="button" class="plain" onClick={() => { onClose(); confirmThen(`Remove ${user.name} from your friends?`, "Remove friend", () => { ask("unfriend", { userId: user.id }).catch(problem); }); }}>Remove friend</button>}

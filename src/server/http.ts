@@ -1,5 +1,5 @@
 /** The HTTP side of the app, shared by the Cloudflare and Node servers. */
-import { Hub, UserError, type Scope } from "./hub.ts";
+import { Hub, network, UserError, type Scope } from "./hub.ts";
 
 export interface HttpEnv { TURN_KEY_ID?: string; TURN_KEY_API_TOKEN?: string }
 const MAX_UPLOAD = 2_000_000;
@@ -64,10 +64,11 @@ export async function handleApi(request: Request, hub: Hub, env: HttpEnv, ip: st
     if (path === "health") return json({ status: "ok" });
     if (post && !sameOrigin(request)) throw new UserError("This request came from another site.", 403);
     if (post && (path === "register" || path === "login" || path === "guest")) {
-      const token = await hub[path](await readJson(request), ip);
+      const token = await hub[path]({ ...await readJson(request), agent: request.headers.get("User-Agent") }, ip);
       return json({ ok: true }, 200, cookie(token, 60 * 86_400));
     }
     const session = await hub.session(cookieToken(request));
+    if (post && path === "places") return json(await hub.places(await readJson(request), session?.user ?? network(ip)));
     if (path === "session") return json({ loggedIn: !!session });
     if (!session) return json({ error: "Log in first." }, 401);
     if (post && path === "logout") {
@@ -78,10 +79,17 @@ export async function handleApi(request: Request, hub: Hub, env: HttpEnv, ip: st
       return json({ id: hub.upload(session.user, url.searchParams.get("scope") as Scope, await readBody(request, MAX_UPLOAD)) });
     }
     if (post && path === "suggest") return json(await hub.suggest(session.user, await readJson(request)));
+    if (path === "alerts") return json(hub.alerts(session.user));
     if (path === "ice") {
       if (!hub.inCall(session.user)) throw new UserError("You are not in a call.", 403);
       hub.limit(`ice:${session.user}`, 40, 3600);
       return json(await iceServers(env));
+    }
+    if (path.startsWith("play/photo/")) {
+      hub.limit(`photo:${session.user}`, 60, 300);
+      const photo = await hub.arcade.photo(session.user, Number(path.split("/")[3]));
+      if (!photo) return json({ error: "That round has not started." }, 404);
+      return new Response(photo.data as BodyInit, { headers: { "Content-Type": photo.type, "Cache-Control": "private, max-age=600", "X-Content-Type-Options": "nosniff" } });
     }
     if (path.startsWith("media/")) {
       const file = hub.media(session.user, path.slice(6));

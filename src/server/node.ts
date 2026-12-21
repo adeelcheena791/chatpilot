@@ -34,8 +34,12 @@ export async function start(port: number, database: string, env: Record<string, 
     send: (tag, text) => tags.get(tag)?.forEach(ws => ws.send(text)),
     count: tag => tags.get(tag)?.size ?? 0,
     close: (tag, code = 4001) => tags.get(tag)?.forEach(ws => ws.close(code)),
+    wakeAt: at => { next = Math.min(at, next ?? at); clearTimeout(alarm); alarm = setTimeout(wake, Math.max(1000, next - Date.now())); },
   };
+  let alarm: NodeJS.Timeout | undefined, next: number | null = null;
+  const wake = () => { next = null; const due = hub.deliver(); if (due) sockets.wakeAt(due); };
   const hub = new Hub(openDatabase(database), sockets, env, work => { work.catch(console.error); });
+  wake();
   const root = join(import.meta.dirname, "../../dist");
   // The same security headers that Cloudflare reads from this file.
   const rules = (await readFile(join(import.meta.dirname, "../../public/_headers"), "utf8")).split(/^\/(?!\*)/m)[0];
@@ -91,6 +95,7 @@ export async function start(port: number, database: string, env: Record<string, 
   await new Promise<void>(done => server.listen(port, done));
   return { hub, port: (server.address() as { port: number }).port, stop: () => {
     clearInterval(cleaner);
+    clearTimeout(alarm);
     for (const ws of upgrader.clients) ws.terminate();
     server.close();
   } };

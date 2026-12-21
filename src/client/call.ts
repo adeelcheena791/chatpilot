@@ -1,5 +1,6 @@
 /** Voice and video calls. Sound and picture go straight from one browser to the other. */
 import { effect, signal } from "@preact/signals";
+import { callCode } from "../shared/safety.ts";
 import type { Chat, Push, User } from "../shared/types.ts";
 import { ask, http, notify, Offline, onCall, online, otherPerson, problem, say } from "./store.ts";
 
@@ -7,8 +8,14 @@ export interface Call {
   id: string; peer: User; video: boolean;
   phase: "calling" | "ringing" | "connecting" | "active" | "ended";
   note: string; since: number; muted: boolean; camera: boolean; sharing: boolean; peerCamera: boolean;
+  /** Equal on both phones when nobody sits between them. */
+  code?: string;
 }
 export const call = signal<Call | null>(null);
+/** True while the call is only a bar at the top, so that people can chat or play during it. */
+export const callSmall = signal(false);
+/** A group call also uses the microphone. Set by talk.ts. */
+export const otherCall = { active: () => false };
 export const localStream = signal<MediaStream | null>(null);
 export const remoteStream = signal<MediaStream | null>(null);
 
@@ -46,7 +53,7 @@ function ring(incoming: boolean) {
   ringer = { stop: () => { clearInterval(repeat); audio.close(); navigator.vibrate?.(0); ringer = null; } };
 }
 
-async function getMedia(video: boolean): Promise<MediaStream> {
+export async function getMedia(video: boolean): Promise<MediaStream> {
   if (!navigator.mediaDevices) throw new Error("This browser cannot make calls. Try the newest Chrome, Edge, Firefox or Safari.");
   const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
   try {
@@ -78,6 +85,8 @@ async function prepare() {
     if (state === "connected") {
       clearTimeout(timer);
       patch({ phase: "active", note: "", since: call.value?.since || Date.now() });
+      const keys = [connection.localDescription, connection.remoteDescription].map(d => d?.sdp.match(/a=fingerprint:\S+ (\S+)/)?.[1] ?? "");
+      if (call.value && keys.every(Boolean)) { const { id } = call.value; callCode(id, keys).then(code => { if (alive(id)) patch({ code }); }); }
       navigator.wakeLock?.request("screen").then(lock => { wakeLock = lock; }, () => {});
     } else if (state === "disconnected" || state === "failed") {
       patch({ note: "Reconnecting" });
@@ -123,6 +132,8 @@ async function handleSignal(data: any) {
 export async function startCall(chat: Chat, video: boolean) {
   const peer = otherPerson(chat);
   if (!peer || call.value) return;
+  if (otherCall.active()) return say("Leave the group call first.", true);
+  callSmall.value = false;
   polite = false;
   const id = crypto.randomUUID();
   call.value = { id, peer, video, phase: "calling", note: "", since: 0, muted: false, camera: video, sharing: false, peerCamera: video };
@@ -261,8 +272,9 @@ onCall((push: Extract<Push, { ev: "call" }>) => {
     if (call.value?.id === push.callId) return;
     // Both called at the same moment. The server turns the second call into an answer, so keep waiting for that.
     if (call.value?.phase === "calling" && call.value.peer.id === push.from.id) return;
-    if (call.value && call.value.phase !== "ended") return void ask("call", { callId: push.callId, type: "busy" }).catch(() => {});
+    if ((call.value && call.value.phase !== "ended") || otherCall.active()) return void ask("call", { callId: push.callId, type: "busy" }).catch(() => {});
     polite = true;
+    callSmall.value = false;
     call.value = { id: push.callId, peer: push.from, video: push.video, phase: "ringing", note: "", since: 0, muted: false, camera: push.video, sharing: false, peerCamera: push.video };
     ring(true);
     notify(push.from.name, push.video ? "Incoming video call" : "Incoming voice call", `/c/${push.chatId}`);

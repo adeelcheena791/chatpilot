@@ -3,14 +3,23 @@ import { useSignal, useSignalEffect } from "@preact/signals";
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef } from "preact/hooks";
 import type { Chat, Tone, User } from "../shared/types.ts";
+import { GAMES, info } from "../shared/games/types.ts";
 import { startCall } from "./call.ts";
-import { ago, dayOf, length, record, shrink, timeOf } from "./lib.ts";
+import { openRoom } from "./play.ts";
+import { joinTalk, talk, talks } from "./talk.ts";
+import { ago, dayOf, hourIn, length, record, shrink, sky, timeOf } from "./lib.ts";
 import { PeoplePicker, PersonCard } from "./people.tsx";
+import { MoneyPause } from "./shield.tsx";
+import { isSealed, readAloud, Sealed, SealTray, shownText, Translation, TranslationCheck } from "./language.tsx";
+import { language } from "../shared/languages.ts";
+import { HeartNote } from "./heart.tsx";
+import { degrees, looks, weathers } from "./weather.ts";
+import { FriendBar, SunriseTray, Waiting } from "./times.tsx";
 import {
   ask, chatName, discard, friends, go, http, loadMessages, markRead, me, mediaUrl, online, otherPerson, preview, problem, resend, send,
   say, threads, typing, unread, type LocalMessage,
 } from "./store.ts";
-import { Avatar, confirmThen, Icon, IconButton, LocalTime, Modal, pickFiles, Sky } from "./ui.tsx";
+import { Avatar, confirmThen, Icon, IconButton, LocalTime, minute, Modal, pickFiles, Sky } from "./ui.tsx";
 
 const REACTIONS = ["❤️", "👍", "😂", "😮", "😢", "🙏"];
 const EMOJI = [..."😀😂😊😍🥰😎🤔😅😭😡👍👎👏🙏💪🤝👋🎉🔥✨❤💙💛🌙☀🌧🍕☕🎂⚽🎮🎵📚💻✈🚗🏠⏰✅❌"];
@@ -43,9 +52,14 @@ export function Conversation({ chat }: { chat: Chat }) {
   // On a tall screen the first page may not fill the space, and then there is nothing to scroll.
   useEffect(() => { const el = list.current; if (el && messages.length && el.scrollHeight <= el.clientHeight && thread?.more && !thread.loading) loadMessages(chat.id).catch(() => {}); }, [messages.length, thread?.loading]);
 
+  const friend = !group && other && !other.bot && canWrite ? other : undefined, above = sky(hourIn(other?.tz ?? mine.tz));
+  const weather = friend && weathers.value[friend.id];
+  minute.value;
+  const talking = talks.value[chat.id]?.people.length ?? 0, choosing = useSignal(false);
+
   return (
-    <section class="conversation" aria-label={`Chat with ${chatName(chat)}`}>
-      <Sky tz={other?.tz ?? mine.tz} class="chat-top">
+    <section class="conversation" style={{ "--above": above.top, "--glow": above.low }} aria-label={`Chat with ${chatName(chat)}`}>
+      <Sky tz={other?.tz ?? mine.tz} weather={weather && looks(weather).effect} class="chat-top">
         <IconButton icon="back" label="Back to chats" class="back" onClick={() => go("/chats")} />
         <button type="button" class="who" onClick={() => { details.value = true; }}>
           <Avatar user={other} name={chat.name} size={46} />
@@ -53,15 +67,20 @@ export function Conversation({ chat }: { chat: Chat }) {
             <strong>{chatName(chat)}</strong>
             <small>{writing.length ? `${writing.join(", ")} ${writing.length > 1 ? "are" : "is"} typing…`
               : group ? `${chat.members.length} people` : !other ? "This account was deleted" : other.bot ? "AI companion"
-              : !canWrite ? `@${other.username}` : <>{other.online ? "Online" : `Last here ${ago(other.lastSeen)}`}, <LocalTime tz={other.tz} /></>}</small>
+              : !canWrite ? `@${other.username}` : <>{other.online ? "Online" : `Last here ${ago(other.lastSeen)}`}, {weather && `${degrees(weather.temp)}, `}<LocalTime tz={other.tz} /></>}</small>
           </span>
         </button>
         {!group && other && !other.bot && canWrite && <>
           <IconButton icon="phone" label="Voice call" onClick={() => startCall(chat, false)} />
           <IconButton icon="video" label="Video call" onClick={() => startCall(chat, true)} />
         </>}
+        {group && talk.value?.id !== chat.id && <button type="button" class={`group-call ${talking ? "on" : ""}`} aria-label={talking ? `Join the call, ${talking} inside` : "Start a group call"} onClick={() => joinTalk(chat.id)}><Icon name="phone" />{talking > 0 && <span>Join {talking}</span>}</button>}
+        {canWrite && !other?.bot && <IconButton icon="game" label="Play a game" onClick={() => { choosing.value = true; }} />}
       </Sky>
-      {other?.status && !other.bot && canWrite && <p class="status-line" dir="auto">{other.status}</p>}
+      {choosing.value && <Modal title="Play a game" onClose={() => { choosing.value = false; }}><ul class="game-pick">{GAMES.map(g => <li key={g.id}><button type="button" onClick={() => { choosing.value = false; openRoom(g.id, chat.id); }}><strong>{g.name}</strong><small>{g.text}</small></button></li>)}</ul></Modal>}
+      {friend?.status && <p class="status-line" dir="auto">{friend.status}</p>}
+      {friend && <FriendBar chat={chat} user={friend} />}
+      {friend && <MoneyPause chat={chat} messages={messages} />}
 
       <div class="messages" ref={list} onScroll={scrolled} role="log" aria-live="polite">
         <div class="stack">
@@ -85,7 +104,8 @@ export function Conversation({ chat }: { chat: Chat }) {
       </div>
 
       {away.value && <button type="button" class="latest" onClick={() => { list.current!.scrollTop = 0; }}>{unread(chat) > 0 ? "New messages" : "Newest messages"}</button>}
-      {canWrite ? <Composer key={chat.id} chat={chat} onSend={() => { list.current!.scrollTop = 0; }} replying={replying.value} editing={editing.value} clear={() => { replying.value = editing.value = null; }} />
+      {friend && <Waiting chat={chat} user={friend} />}
+      {canWrite ? <Composer key={chat.id} chat={chat} friend={friend} onSend={() => { list.current!.scrollTop = 0; }} replying={replying.value} editing={editing.value} clear={() => { replying.value = editing.value = null; }} reopen={message => { editing.value = message; }} />
         : <p class="closed">{other ? <>You are not friends now, so this chat is read-only. <button type="button" class="link" onClick={() => ask("request", { username: other.username }).catch(problem)}>Send a friend request</button></> : "This person deleted their account."}</p>}
       {photo.value && <Modal title="Photo" onClose={() => { photo.value = null; }} class="viewer"><img src={photo.value} alt="Photo from the chat" /></Modal>}
       {details.value && (group ? <GroupDetails chat={chat} onClose={() => { details.value = false; }} /> : other && <PersonCard user={other} onClose={() => { details.value = false; }} />)}
@@ -111,8 +131,14 @@ function Bubble({ message, chat, joined, author, quoted, active, onActive, onRep
     return <p class="system call-note"><Icon name={video ? "video" : "phone"} size={18} /> {label}, {timeOf(message.at)}
       {missed && chat.kind === "direct" && <button type="button" class="link" onClick={() => startCall(chat, !!video)}>Call {own ? "again" : "back"}</button>}</p>;
   }
+  if (message.kind === "game") {
+    const game = info(message.meta?.game ?? ""), old = Date.now() - message.at > 6 * 3_600_000;
+    return <div class="game-note"><Icon name="dice" size={30} /><span><strong>{own ? `You opened ${game?.name ?? "a game"}` : `${name} wants to play ${game?.name ?? "a game"}`}</strong><small>{timeOf(message.at)}{!game ? ". This game is no longer in the app" : !old && `, code ${message.meta?.code}`}</small></span>
+      {!old && game && <button type="button" class="primary" onClick={() => go(`/play/${message.meta?.code}`)}>{own ? "Open" : "Join"}</button>}</div>;
+  }
   const others = chat.members.filter(m => m.user.id !== me.value!.id), settled = !message.pending && !message.failed;
   const read = others.length > 0 && others.every(m => m.read >= message.seq);
+  const words = isSealed(message) ? "" : shownText(message);
   const act = (work: () => void) => () => { onActive(false); work(); };
 
   return (
@@ -120,17 +146,19 @@ function Bubble({ message, chat, joined, author, quoted, active, onActive, onRep
       {chat.kind === "group" && !own && <span class="face">{!joined && <Avatar user={author} size={32} />}</span>}
       <div class="bubble-wrap">
         {chat.kind === "group" && !own && !joined && <span class="author">{name}</span>}
-        <div class={`bubble of-${message.kind} ${message.deleted ? "deleted" : ""}`} onDblClick={() => settled && !message.deleted && onActive(!active)}>
+        <div class={`bubble of-${message.kind} ${message.deleted ? "deleted" : ""} ${isSealed(message) ? "is-sealed" : ""}`} onDblClick={() => settled && !message.deleted && onActive(!active)}>
           {quoted === null && <span class="quote">An earlier message</span>}
           {quoted && <span class="quote" dir="auto"><b>{quoted.from === me.value!.id ? "You" : chat.members.find(m => m.user.id === quoted.from)?.user.name ?? "Someone"}</b>{preview(quoted).slice(0, 120)}</span>}
-          {message.deleted ? "This message was deleted" : <>
+          {message.deleted ? "This message was deleted" : isSealed(message) ? <Sealed message={message} friend={others[0]?.user} /> : <>
             {message.kind === "photo" && <button type="button" class="photo" onClick={() => onPhoto(source)} aria-label="Open photo"><img src={source} alt="" width={message.meta?.w} height={message.meta?.h} loading="lazy" /></button>}
             {message.kind === "voice" && <Voice src={source} seconds={message.meta?.seconds ?? 1} seed={message.id} />}
-            {message.text && <span class="words" dir="auto">{linked(message.text)}</span>}
+            {message.kind === "pulse" && message.meta?.gaps && <HeartNote bpm={message.meta.bpm ?? 0} gaps={message.meta.gaps} own={own} />}
+            {words && <span class="words" dir="auto" lang={words !== message.text ? me.value!.lang : undefined}>{linked(words)}</span>}
           </>}
-          <span class="meta">{message.edited && !message.deleted && "edited "}{timeOf(message.at)}
+          <span class="meta">{message.meta?.sunrise && !message.deleted && <span class="with-sun"><Icon name="sunrise" size={15} /> sunrise</span>}{message.meta?.opened && !message.deleted && <span class="with-sun"><Icon name="lock" size={14} /> opened</span>}{message.edited && !message.deleted && "edited "}{timeOf(message.at)}
             {own && !message.failed && <i class={`tick ${message.pending ? "wait" : read ? "read" : ""}`} role="img" aria-label={message.pending ? "Sending" : read ? "Read" : "Sent"} />}</span>
         </div>
+        {!isSealed(message) && <Translation message={message} chat={chat} author={author} />}
         {Object.keys(message.reactions).length > 0 && <div class="reactions">{Object.entries(message.reactions).map(([emoji, users]) => (
           <button type="button" key={emoji} class={users.includes(me.value!.id) ? "mine" : ""} title={users.map(u => chat.members.find(m => m.user.id === u)?.user.name ?? "Someone").join(", ")}
             onClick={() => ask("react", { messageId: message.id, emoji }).catch(problem)}>{emoji}{users.length > 1 && ` ${users.length}`}</button>
@@ -142,8 +170,9 @@ function Bubble({ message, chat, joined, author, quoted, active, onActive, onRep
         {active && <Menu close={() => onActive(false)}>
           <div class="react-row">{REACTIONS.map(emoji => <button type="button" key={emoji} aria-label={`React with ${emoji}`} onClick={act(() => { ask("react", { messageId: message.id, emoji }).catch(problem); })}>{emoji}</button>)}</div>
           <button type="button" onClick={act(onReply)}><Icon name="reply" size={18} /> Reply</button>
-          {message.text && <button type="button" onClick={act(() => { navigator.clipboard.writeText(message.text).catch(() => {}); })}><Icon name="link" size={18} /> Copy text</button>}
-          {own && message.kind === "text" && <button type="button" onClick={act(onEdit)}><Icon name="edit" size={18} /> Edit</button>}
+          {words && "speechSynthesis" in window && <button type="button" onClick={act(() => readAloud(message, author))}><Icon name="sound" size={18} /> Read aloud</button>}
+          {words && <button type="button" onClick={act(() => { navigator.clipboard.writeText(words).catch(() => {}); })}><Icon name="link" size={18} /> Copy text</button>}
+          {own && message.kind === "text" && !isSealed(message) && <button type="button" onClick={act(onEdit)}><Icon name="edit" size={18} /> Edit</button>}
           {own && <button type="button" class="bad" onClick={act(() => confirmThen("Delete this message for everyone?", "Delete message", () => { ask("delete", { messageId: message.id }).catch(problem); }))}><Icon name="trash" size={18} /> Delete</button>}
         </Menu>}
       </div>}
@@ -189,8 +218,8 @@ function Voice({ src, seconds, seed }: { src: string; seconds: number; seed: str
   );
 }
 
-function Composer({ chat, replying, editing, clear, onSend }: { chat: Chat; onSend(): void; replying: LocalMessage | null; editing: LocalMessage | null; clear(): void }) {
-  const text = useSignal(drafts.get(chat.id) ?? ""), tray = useSignal<"" | "emoji" | "ai">(""), recording = useSignal<Awaited<ReturnType<typeof record>> | null>(null);
+function Composer({ chat, friend, replying, editing, clear, reopen, onSend }: { chat: Chat; friend?: User; onSend(): void; replying: LocalMessage | null; editing: LocalMessage | null; clear(): void; reopen(message: LocalMessage): void }) {
+  const text = useSignal(drafts.get(chat.id) ?? ""), tray = useSignal<"" | "emoji" | "ai" | "sunrise" | "seal">(""), recording = useSignal<Awaited<ReturnType<typeof record>> | null>(null);
   const box = useRef<HTMLTextAreaElement>(null), lastTyping = useRef(0), wasEditing = useRef(false), asking = useRef(false), gone = useRef(false);
   const grow = () => { const el = box.current; if (el) { el.style.height = "0"; el.style.height = `${Math.min(150, el.scrollHeight)}px`; } };
   const set = (value: string) => { text.value = value; if (!editing) drafts.set(chat.id, value); requestAnimationFrame(grow); };
@@ -216,7 +245,11 @@ function Composer({ chat, replying, editing, clear, onSend }: { chat: Chat; onSe
     const body = text.value.trim();
     if (!body) return;
     if (body.length > 4000) return problem(new Error("This message is too long. The limit is 4000 characters."));
-    if (editing) return void ask("edit", { messageId: editing.id, text: body }).then(clear, problem); // the text stays in the box if this fails
+    if (editing) {
+      // Leave edit mode at once, or whatever is typed next would change this message again.
+      ask("edit", { messageId: editing.id, text: body }).catch(error => { problem(error); if (!gone.current) reopen({ ...editing, text: body }); });
+      return clear();
+    }
     send(chat.id, { text: body, replyTo: replying?.id ?? null });
     onSend();
     set("");
@@ -246,14 +279,21 @@ function Composer({ chat, replying, editing, clear, onSend }: { chat: Chat; onSe
     if (blob) send(chat.id, { kind: "voice", blob, meta: { seconds } });
   }} />;
   return (
-    <form class="composer" onSubmit={e => { e.preventDefault(); submit(); }} onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); photos([...e.dataTransfer?.files ?? []]); }}>
+    <form class={`composer ${friend && text.value.trim() && !editing ? "has-text" : ""}`} onSubmit={e => { e.preventDefault(); submit(); }} onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); photos([...e.dataTransfer?.files ?? []]); }}>
       {(replying || editing) && <div class="context"><span><b>{editing ? "Edit message" : "Reply to"}</b> {preview((editing ?? replying)!).slice(0, 100)}</span><IconButton icon="close" label="Cancel" onClick={clear} /></div>}
-      {tray.value === "ai" && <Suggestions chat={chat} pick={value => { set(value); tray.value = ""; box.current?.focus(); }} />}
+      {tray.value === "ai" && <Suggestions chat={chat} draft={text.value} pick={value => { set(value); tray.value = ""; box.current?.focus(); }} />}
       {tray.value === "emoji" && <div class="emoji">{EMOJI.map(e => <button type="button" key={e} onClick={() => insert(e)}>{e}</button>)}</div>}
-      <div class="write">
-        <IconButton icon="photo" label="Send photos" onClick={() => pickFiles("image/*", true, photos)} />
+      {tray.value === "sunrise" && friend && !editing && <SunriseTray chat={chat} user={friend} text={text.value} done={() => { set(""); tray.value = ""; clear(); }} />}
+      {tray.value === "seal" && friend && !editing && <SealTray chat={chat} friend={friend} text={text.value} done={() => { set(""); tray.value = ""; clear(); onSend(); }} />}
+      {friend && !editing && <TranslationCheck chat={chat} friend={friend} text={text.value} />}
+      {friend && text.value.trim() && !editing && <div key="ways" class="send-ways" role="group" aria-label="Other ways to send">
+        <button type="button" aria-expanded={tray.value === "sunrise"} onClick={() => { tray.value = tray.value === "sunrise" ? "" : "sunrise"; }}><Icon name="sunrise" size={18} /> At sunrise</button>
+        <button type="button" aria-expanded={tray.value === "seal"} onClick={() => { tray.value = tray.value === "seal" ? "" : "seal"; }}><Icon name="lock" size={18} /> Seal it</button></div>}
+      {/* The key keeps the same text box, so typing never loses the keyboard when the rows above change. */}
+      <div key="write" class="write">
+        <IconButton icon="photo" label="Send photos" class="photo-button" onClick={() => pickFiles("image/*", true, photos)} />
         <div class="box">
-          <textarea ref={box} rows={1} dir="auto" value={text.value} placeholder="Write a message" aria-label="Message" enterkeyhint="send"
+          <textarea ref={box} rows={1} dir="auto" value={text.value} placeholder={friend?.lang && friend.lang !== me.value!.lang ? `Any language. ${friend.name} reads ${language(friend.lang)?.own}` : "Write a message"} aria-label="Message" enterkeyhint="send"
             onInput={e => {
               set(e.currentTarget.value);
               if (Date.now() - lastTyping.current > 3000 && online.value) { lastTyping.current = Date.now(); ask("typing", { chatId: chat.id }).catch(() => {}); }
@@ -290,21 +330,26 @@ function Recorder({ session, done }: { session: Awaited<ReturnType<typeof record
   );
 }
 
-const TONES: [Tone, string][] = [["friendly", "Friendly"], ["funny", "Funny"], ["caring", "Caring"], ["formal", "Formal"]];
+const TONES: [Tone, string][] = [["friendly", "Friendly"], ["formal", "Professional"], ["caring", "Caring"], ["funny", "Funny"]];
 const tone = { current: (localStorage.getItem("tone") ?? "friendly") as Tone };
-function Suggestions({ chat, pick }: { chat: Chat; pick(text: string): void }) {
-  const chosen = useSignal<Tone>(tone.current), result = useSignal<{ suggestions: string[]; ai: boolean } | null>(null), run = useRef(0);
+/** Replies to the chat, or better versions of the text that is already written. */
+function Suggestions({ chat, draft, pick }: { chat: Chat; draft: string; pick(text: string): void }) {
+  const chosen = useSignal<Tone>(tone.current), polish = useSignal(draft.trim().length > 3), again = useSignal(0), result = useSignal<{ suggestions: { label: string; text: string }[]; ai: boolean } | null>(null), run = useRef(0), text = useRef(draft.trim());
   useSignalEffect(() => {
-    const wanted = chosen.value, mine = ++run.current;
+    const wanted = chosen.value, mine = ++run.current, body = { chatId: chat.id, tone: wanted, ...(polish.value && { draft: text.current }) };
+    again.value;
     result.value = null;
-    http("suggest", { chatId: chat.id, tone: wanted }).then(r => { if (run.current === mine) result.value = r; }, error => { if (run.current === mine) { problem(error); result.value = { suggestions: [], ai: false }; } });
+    http("suggest", body).then((r: { suggestions: string[]; labels?: string[]; ai: boolean }) => { if (run.current === mine) result.value = { ai: r.ai, suggestions: r.suggestions.map((text, i) => ({ text, label: r.labels?.[i] ?? "" })) }; }, error => { if (run.current === mine) { problem(error); result.value = { suggestions: [], ai: false }; } });
   });
+  const shown = result.value;
   return (
     <div class="suggestions" aria-live="polite">
+      {text.current.length > 3 && <div class="tones" role="group" aria-label="What to write"><button type="button" aria-pressed={polish.value} onClick={() => { polish.value = true; }}>Improve my text</button><button type="button" aria-pressed={!polish.value} onClick={() => { polish.value = false; }}>Suggest replies</button></div>}
       <div class="tones" role="group" aria-label="Tone">{TONES.map(([id, label]) => <button type="button" key={id} aria-pressed={chosen.value === id} onClick={() => { tone.current = id; localStorage.setItem("tone", id); chosen.value = id; }}>{label}</button>)}</div>
-      {!result.value ? <p class="quiet">Reading the last messages. You can keep typing.</p> : <>
-        {result.value.suggestions.map(s => <button type="button" class="suggestion" dir="auto" key={s} onClick={() => pick(s)}>{s}</button>)}
-        <p class="quiet">{result.value.ai ? "Written by AI from the last 12 messages. Tap one to edit it before sending." : "The AI is busy, so these are ready-made replies. Your chat is not affected."}</p>
+      {!shown ? <p class="quiet">{polish.value ? "Reading your text…" : "Reading the last messages. You can keep typing."}</p> : <>
+        {shown.suggestions.map(s => <button type="button" class="suggestion" key={s.text} onClick={() => pick(s.text)}>{s.label && <small>{s.label}</small>}<span dir="auto">{s.text}</span></button>)}
+        <div class="suggest-foot"><p class="quiet">{shown.ai ? polish.value ? "Written by AI. The meaning stays yours, so read it before sending." : "Written by AI from the last 12 messages. Tap one to edit it before sending." : polish.value ? "The AI is busy, so your text stays as it is. Try again in a minute." : "The AI is busy, so these are ready-made replies. Your chat is not affected."}</p>
+          <button type="button" class="link" onClick={() => { again.value++; }}>{shown.ai ? "Show others" : "Try again"}</button></div>
       </>}
     </div>
   );
